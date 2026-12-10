@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
 import fcntl
 import hashlib
 import json
@@ -701,6 +701,12 @@ def state_db_path() -> Path:
         reverse=True,
     )
     return candidates[0] if candidates else preferred
+
+
+def desktop_catalog_db_path() -> Path:
+    # The release catalog takes precedence over the retained legacy catalog.
+    catalog = DESKTOP_CATALOG_DB.with_name("codex.db")
+    return catalog if catalog.is_file() else DESKTOP_CATALOG_DB
 
 
 def log(message: str) -> None:
@@ -1706,11 +1712,31 @@ def write_runtime_status(active_runs: int | None = None) -> None:
             return
 
 
-def desktop_project_names() -> dict[str, str]:
+def desktop_project_state() -> dict[str, Any]:
+    """Read the project maps from the current Desktop store, or legacy JSON."""
+    database = DESKTOP_STATE_PATH.with_suffix(".sqlite")
+    if database.is_file():
+        with closing(sqlite3.connect(f"{database.as_uri()}?mode=ro", uri=True, timeout=2)) as connection:
+            rows = connection.execute(
+                "SELECT key, value FROM settings WHERE scope = 'global' "
+                "AND key IN ('local-projects', 'thread-project-assignments')"
+            ).fetchall()
+        try:
+            state = {key: json.loads(value) for key, value in rows}
+        except (TypeError, ValueError) as exc:
+            raise sqlite3.DatabaseError("invalid Codex Desktop project state") from exc
+        if any(not isinstance(value, dict) for value in state.values()):
+            raise sqlite3.DatabaseError("invalid Codex Desktop project state")
+        return state
     try:
         state = json.loads(DESKTOP_STATE_PATH.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return {}
+    return state if isinstance(state, dict) else {}
+
+
+def desktop_project_names() -> dict[str, str]:
+    state = desktop_project_state()
     projects = state.get("local-projects", {})
     assignments = state.get("thread-project-assignments", {})
     if not isinstance(projects, dict) or not isinstance(assignments, dict):
@@ -1729,10 +1755,7 @@ def desktop_project_names() -> dict[str, str]:
 
 
 def desktop_projects() -> list[dict[str, str]]:
-    try:
-        state = json.loads(DESKTOP_STATE_PATH.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return []
+    state = desktop_project_state()
     projects = state.get("local-projects", {})
     if not isinstance(projects, dict):
         return []
@@ -1804,7 +1827,7 @@ def note_task_database_failure(exc: BaseException, stage: str) -> None:
 def _read_tasks_by_archive_state(archived: bool) -> list[sqlite3.Row]:
     state_db = state_db_path()
     connection = sqlite3.connect(
-        f"file:{DESKTOP_CATALOG_DB}?mode=ro",
+        f"{desktop_catalog_db_path().as_uri()}?mode=ro",
         uri=True,
         timeout=2,
     )
@@ -1938,7 +1961,7 @@ def archived_tasks(user_id: str) -> list[dict[str, str]]:
 def _read_task_by_id(thread_id: str) -> sqlite3.Row | None:
     state_db = state_db_path()
     connection = sqlite3.connect(
-        f"file:{DESKTOP_CATALOG_DB}?mode=ro",
+        f"{desktop_catalog_db_path().as_uri()}?mode=ro",
         uri=True,
         timeout=2,
     )
@@ -4847,8 +4870,8 @@ def result_roots_for_task(task: dict[str, Any]) -> tuple[Path, ...]:
         if working_directory:
             roots.append(Path(working_directory).resolve())
         try:
-            desktop_state = json.loads(DESKTOP_STATE_PATH.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+            desktop_state = desktop_project_state()
+        except (OSError, sqlite3.Error):
             desktop_state = {}
         assignments = desktop_state.get("thread-project-assignments", {})
         projects = desktop_state.get("local-projects", {})
@@ -8169,6 +8192,8 @@ def build_task_subscriptions_card(
     change: str = "",
     subscription_revision: int = 0,
     project_names: list[str] | None = None,
+    *,
+    catalog_unavailable: bool = False,
 ) -> dict[str, Any]:
     subscribed_ids = set(subscriptions)
     selected = next((task for task in tasks if task["id"] == selected_id), None)
@@ -8180,7 +8205,10 @@ def build_task_subscriptions_card(
         if project_filter in projects
         else selected["project"] if selected else projects[0] if projects else None
     )
-    project_tasks = [task for task in tasks if task["project"] == active_project]
+    project_tasks = (
+        [] if catalog_unavailable
+        else [task for task in tasks if task["project"] == active_project]
+    )
     page_count = max(1, (len(project_tasks) + TASKS_PER_PAGE - 1) // TASKS_PER_PAGE)
     active_page = min(max(page, 0), page_count - 1)
     start = active_page * TASKS_PER_PAGE
@@ -8198,8 +8226,14 @@ def build_task_subscriptions_card(
             ),
         }
     ]
-    elements.append({"tag": "markdown", "content": "**新增订阅**"})
-    if projects:
+    if catalog_unavailable:
+        elements.append({
+            "tag": "markdown",
+            "content": "暂时无法读取 Task 列表，请稍后刷新订阅列表。",
+        })
+    else:
+        elements.append({"tag": "markdown", "content": "**新增订阅**"})
+    if projects and not catalog_unavailable:
         elements.append(
             {
                 "tag": "select_static",
@@ -8263,16 +8297,17 @@ def build_task_subscriptions_card(
                 ),
             }
         )
-    else:
+    elif not catalog_unavailable:
         elements.append(
             {"tag": "markdown", "content": "当前项目没有可订阅的 Task。"}
         )
-    elements.append(
-        {
-            "tag": "markdown",
-            "content": f"<font color='grey'>第 {active_page + 1}/{page_count} 页 · {len(project_tasks)} 个 Task</font>",
-        }
-    )
+    if not catalog_unavailable:
+        elements.append(
+            {
+                "tag": "markdown",
+                "content": f"<font color='grey'>第 {active_page + 1}/{page_count} 页 · {len(project_tasks)} 个 Task</font>",
+            }
+        )
     if active_page > 0:
         elements.append(
             {
@@ -8311,24 +8346,25 @@ def build_task_subscriptions_card(
             ],
         }
     )
-    elements.append(
-        {
-            "tag": "markdown",
-            "content": (
-                f"**已订阅 Task · {len(subscribed_tasks)} 个**\n"
-                + (
-                    "\n".join(
-                        f"- ✅ {card_markdown_escape(option_text(task))}"
-                        for task in subscribed_tasks
+    if subscribed_tasks or not catalog_unavailable:
+        elements.append(
+            {
+                "tag": "markdown",
+                "content": (
+                    f"**已订阅 Task · {len(subscribed_tasks)} 个**\n"
+                    + (
+                        "\n".join(
+                            f"- ✅ {card_markdown_escape(option_text(task))}"
+                            for task in subscribed_tasks
+                        )
+                        + "\n\n选择一个或多个 Task 后一次取消；这里只显示当前已订阅的 Task。"
+                        if subscribed_tasks
+                        else "尚未订阅任何 Task。"
                     )
-                    + "\n\n选择一个或多个 Task 后一次取消；这里只显示当前已订阅的 Task。"
-                    if subscribed_tasks
-                    else "尚未订阅任何 Task。"
-                )
-            ),
-        }
-    )
-    if subscribed_tasks:
+                ),
+            }
+        )
+    if subscribed_tasks and not catalog_unavailable:
         elements.extend(
             [
                 {
@@ -8401,7 +8437,10 @@ def build_task_subscriptions_card(
             "title": {"tag": "plain_text", "content": "订阅桌面 Task"},
             "subtitle": {
                 "tag": "plain_text",
-                "content": f"已订阅 {len(subscribed_tasks)}/{MAX_TASK_SUBSCRIPTIONS_PER_USER} 个",
+                "content": (
+                    "Task 目录暂时不可用" if catalog_unavailable
+                    else f"已订阅 {len(subscribed_tasks)}/{MAX_TASK_SUBSCRIPTIONS_PER_USER} 个"
+                ),
             },
             "template": "blue",
             "icon": {"tag": "standard_icon", "token": "ai-common_colorful"},
@@ -10025,10 +10064,14 @@ def task_subscriptions_card_for_state(
     change: str = "",
 ) -> dict[str, Any]:
     with _state_lock:
+        catalog_unavailable = False
         try:
             tasks = recent_tasks(user_id)
+            projects = task_project_options(user_id, tasks)
         except (OSError, sqlite3.Error) as exc:
             tasks = []
+            projects = []
+            catalog_unavailable = True
             note_task_database_failure(exc, "subscription-catalog")
         subscriptions = user_task_subscriptions(state, user_id)
         previous_subscription_ids = set(subscriptions)
@@ -10040,12 +10083,25 @@ def task_subscriptions_card_for_state(
                 retained_task = task_by_id(task_id, user_id)
             except (OSError, sqlite3.Error) as exc:
                 note_task_database_failure(exc, "subscription-lookup")
+                if catalog_unavailable:
+                    break
                 continue
             if retained_task is None:
-                subscriptions.pop(task_id, None)
+                if not catalog_unavailable:
+                    subscriptions.pop(task_id, None)
                 continue
             tasks.append(retained_task)
             valid_ids.add(task_id)
+            if retained_task["project"] not in projects:
+                projects.append(retained_task["project"])
+        if catalog_unavailable:
+            return build_task_subscriptions_card(
+                tasks,
+                subscriptions,
+                change=change,
+                subscription_revision=task_subscription_revision(state, user_id),
+                catalog_unavailable=True,
+            )
         if set(subscriptions) != previous_subscription_ids:
             bump_task_subscription_revision(state, user_id)
         selected_map = state.setdefault("subscription_selected_tasks", {})
@@ -10054,7 +10110,6 @@ def task_subscriptions_card_for_state(
             selected_id = ""
         project_map = state.setdefault("subscription_last_projects", {})
         project_filter = str(project_map.get(user_id) or "")
-        projects = task_project_options(user_id, tasks)
         if project_filter not in projects:
             project_filter = (
                 next(
@@ -15788,18 +15843,24 @@ def _handle_card_event_once(event: dict[str, Any]) -> None:
         action_name in {"subscription_project_selector", "subscription_task_selector"}
         or (not action_name and recognized_subscription_card)
     ):
-        tasks = recent_tasks(user_id)
-        projects = set(task_project_options(user_id, tasks))
+        try:
+            tasks = recent_tasks(user_id)
+            projects = set(task_project_options(user_id, tasks))
+        except (OSError, sqlite3.Error) as exc:
+            note_task_database_failure(exc, "subscription-selector")
+            if recognized_subscription_card and ui_intent_is_current(event) and message_id:
+                patch_card(
+                    message_id,
+                    build_task_subscriptions_card([], {}, catalog_unavailable=True),
+                )
+            return
         task_by_value = {task["id"]: task for task in tasks}
         if not action_name:
             if selected_value in projects:
                 action_name = "subscription_project_selector"
             elif selected_value in task_by_value:
                 action_name = "subscription_task_selector"
-            else:
-                log("card ignored reason=unknown-subscription-selector")
-                return
-        stale_selection = False
+        stale_selection = not action_name
         with _state_lock:
             state = load_state()
             if chat_id and not is_authorized_chat(state, user_id, chat_id):
@@ -15811,20 +15872,21 @@ def _handle_card_event_once(event: dict[str, Any]) -> None:
                 return
             if action_name == "subscription_project_selector":
                 if selected_value not in projects:
-                    return
-                state.setdefault("subscription_last_projects", {})[
-                    user_id
-                ] = selected_value
-                state.setdefault("subscription_task_pages", {})[user_id] = 0
-                first = next(
-                    (task for task in tasks if task["project"] == selected_value),
-                    None,
-                )
-                if first:
-                    state.setdefault("subscription_selected_tasks", {})[
+                    stale_selection = True
+                else:
+                    state.setdefault("subscription_last_projects", {})[
                         user_id
-                    ] = first["id"]
-            else:
+                    ] = selected_value
+                    state.setdefault("subscription_task_pages", {})[user_id] = 0
+                    first = next(
+                        (task for task in tasks if task["project"] == selected_value),
+                        None,
+                    )
+                    if first:
+                        state.setdefault("subscription_selected_tasks", {})[
+                            user_id
+                        ] = first["id"]
+            elif action_name == "subscription_task_selector":
                 task = task_by_value.get(selected_value)
                 latest_project = str(
                     state.setdefault("subscription_last_projects", {}).get(user_id)
@@ -16829,7 +16891,7 @@ def diagnostic_report(*, check_desktop: bool = False) -> dict[str, Any]:
         "lark_cli": bool(LARK_CLI and Path(LARK_CLI).is_file()),
         "codex_cli": bool(CODEX_CLI and Path(CODEX_CLI).is_file()),
         "codex_state_db": state_db_path().is_file(),
-        "desktop_catalog_db": DESKTOP_CATALOG_DB.is_file(),
+        "desktop_catalog_db": desktop_catalog_db_path().is_file(),
         "workflow_configuration": workflow_configuration_valid(),
     }
     desktop = desktop_connection_status() if check_desktop else None
@@ -17078,6 +17140,19 @@ def start_event_intake(events: queue.Queue[dict[str, Any]]) -> bool:
 def main() -> int:
     global _quiesced_update_nonce, _update_quiesce_producers_closed
 
+    if sys.argv[1:] == ["--desktop-project-names-json"]:
+        try:
+            projects = desktop_project_state().get("local-projects", {})
+        except (OSError, sqlite3.Error):
+            print("无法读取 Codex 项目列表。")
+            return 1
+        names = {
+            str(project.get("name") or "").strip()
+            for project in (projects.values() if isinstance(projects, dict) else [])
+            if isinstance(project, dict)
+        }
+        print(json.dumps(sorted(names - {""}), ensure_ascii=False))
+        return 0
     if sys.argv[1:] == ["--prepare-codex-connection"]:
         try:
             print(json.dumps(prepare_shared_codex_connection(), ensure_ascii=False))

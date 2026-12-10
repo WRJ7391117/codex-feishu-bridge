@@ -590,7 +590,8 @@ struct BotSetupFlowTestRunner {
         reader = self.source.split("func codexProjectNames", 1)[1].split(
             "func pendingAccessRequests", 1
         )[0]
-        self.assertIn('state["local-projects"]', reader)
+        self.assertIn('"--desktop-project-names-json"', reader)
+        self.assertIn('bundledBridgeDirectory', reader)
         configuration = self.source.split("private struct ConfigurationView", 1)[1].split(
             "private struct DiagnosisView", 1
         )[0]

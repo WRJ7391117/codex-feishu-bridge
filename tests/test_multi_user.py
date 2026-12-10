@@ -1,4 +1,6 @@
 import importlib.util
+from contextlib import closing
+import json
 import os
 from pathlib import Path
 import sqlite3
@@ -87,6 +89,96 @@ class MultiUserTests(unittest.TestCase):
 
         self.assertIsNone(self.bridge.selected_task("ou_member", state))
         self.assertNotIn("ou_member", state["selected"])
+
+    def test_subscription_card_reads_current_desktop_catalog_and_project_assignments(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.bridge.STATE_PATH = root / "bridge-state.json"
+            self.bridge.log = mock.Mock()
+            self.bridge.DESKTOP_STATE_PATH = root / ".codex-global-state.json"
+            self.bridge.DESKTOP_CATALOG_DB = root / "codex-dev.db"
+            state_db = root / "state_5.sqlite"
+            self.bridge.state_db_path = lambda: state_db
+            project = {"id": "project-1", "name": "旧项目", "rootPaths": [str(root)]}
+            legacy_state = {
+                "local-projects": {"project-1": project},
+                "thread-project-assignments": {
+                    "old": {"projectKind": "local", "projectId": "project-1"},
+                },
+            }
+            self.bridge.DESKTOP_STATE_PATH.write_text(json.dumps(legacy_state))
+            with closing(sqlite3.connect(state_db)) as connection, connection:
+                connection.execute(
+                    "CREATE TABLE threads (id TEXT, name TEXT, title TEXT, project_id TEXT, "
+                    "cwd TEXT, archived INTEGER, preview TEXT, rollout_path TEXT, recency_at INTEGER)"
+                )
+                connection.executemany(
+                    "INSERT INTO threads VALUES (?, ?, '', NULL, NULL, ?, '', NULL, ?)",
+                    [("old", "旧 Task", 0, 1), ("current", "当前 Task", 0, 2),
+                     ("uncataloged", "刚创建的 Task", 0, 3), ("missing", "已消失 Task", 0, 4),
+                     ("archived", "已归档 Task", 1, 5)],
+                )
+            for name, rows in (
+                ("codex-dev.db", [("old", "旧 Task", 0, 1)]),
+                ("codex.db", [("current", "当前 Task", 0, 2), ("missing", "已消失 Task", 1, 4),
+                              ("archived", "已归档 Task", 0, 5)]),
+            ):
+                with closing(sqlite3.connect(root / name)) as connection, connection:
+                    connection.execute(
+                        "CREATE TABLE local_thread_catalog (thread_id TEXT, display_title TEXT, "
+                        "project_id TEXT, cwd TEXT, host_id TEXT, missing_candidate INTEGER, "
+                        "source_recency_at INTEGER)"
+                    )
+                    connection.executemany(
+                        "INSERT INTO local_thread_catalog VALUES (?, ?, NULL, NULL, 'local', ?, ?)", rows,
+                    )
+                if name == "codex-dev.db":
+                    self.assertEqual([task["id"] for task in self.bridge.recent_tasks("ou_admin")], ["old"])
+
+            current_state = {
+                "local-projects": {"project-1": {**project, "name": "当前项目"}},
+                "thread-project-assignments": {
+                    task_id: {"projectKind": "local", "projectId": "project-1"}
+                    for task_id in ("current", "uncataloged", "missing", "archived")
+                },
+            }
+            with closing(sqlite3.connect(self.bridge.DESKTOP_STATE_PATH.with_suffix(".sqlite"))) as connection, connection:
+                connection.execute("CREATE TABLE settings (scope TEXT, key TEXT, value TEXT)")
+                connection.executemany(
+                    "INSERT INTO settings VALUES ('global', ?, ?)",
+                    [(key, json.dumps(value)) for key, value in current_state.items()],
+                )
+
+            self.bridge.ALLOWED_USERS["ou_member"] = {"当前项目"}
+            state = {"selected": {"ou_member": "current"}}
+            card = self.bridge.task_subscriptions_card_for_state("ou_member", state)
+            selectors = {e["name"]: e for e in card["body"]["elements"] if e["tag"] == "select_static"}
+            self.assertEqual(selectors["subscription_project_selector"]["initial_option"], "当前项目")
+            self.assertEqual([o["value"] for o in selectors["subscription_task_selector"]["options"]],
+                             ["uncataloged", "current"])
+            self.assertEqual(state["selected"], {"ou_member": "current"})
+            self.assertEqual(self.bridge.task_by_id("current", "ou_member")["project"], "当前项目")
+            self.assertIsNone(self.bridge.task_by_id("missing", "ou_member"))
+            self.assertIsNone(self.bridge.task_by_id("archived", "ou_member"))
+
+            self.bridge.patch_card = mock.Mock(return_value=True)
+            self.bridge._handle_card_event_once({
+                "operator_id": "ou_member", "event_id": "evt_refresh",
+                "message_id": "om_subscription", "action_tag": "button",
+                "action_value": json.dumps({"action": "show_task_subscriptions"}),
+            })
+            refreshed = self.bridge.patch_card.call_args.args[1]
+            self.assertEqual(refreshed, card)
+
+            self.bridge.patch_card.reset_mock()
+            self.bridge._handle_card_event_once({
+                "operator_id": "ou_member", "event_id": "evt_stale_selector",
+                "message_id": "om_subscription", "action_tag": "select_static",
+                "option": "old",
+            })
+            refreshed = self.bridge.patch_card.call_args.args[1]
+            self.assertIn("请在新列表中重新选择", json.dumps(refreshed, ensure_ascii=False))
+            self.assertEqual(self.bridge.load_state()["selected"], {"ou_member": "current"})
 
     def test_new_empty_task_is_resolved_from_state_before_catalog_refresh(self):
         with tempfile.TemporaryDirectory() as directory:

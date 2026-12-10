@@ -176,11 +176,6 @@ private final class BridgeController: @unchecked Sendable {
         FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".codex/log/feishu-bridge.log")
     }
-    var desktopStateURL: URL {
-        FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".codex/.codex-global-state.json")
-    }
-
     private var bundledBridgeDirectory: URL? {
         Bundle.main.resourceURL?.appendingPathComponent("bridge", isDirectory: true)
     }
@@ -467,21 +462,15 @@ private final class BridgeController: @unchecked Sendable {
     }
 
     func codexProjectNames() -> [String] {
-        guard let data = try? Data(contentsOf: desktopStateURL),
-              let state = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let projects = state["local-projects"] as? [String: Any] else {
+        guard let script = bundledBridgeDirectory?.appendingPathComponent("feishu_codex_bridge.py") else {
             return []
         }
-        return Array(
-            Set(
-                projects.values.compactMap { value in
-                    guard let project = value as? [String: Any] else { return nil }
-                    let name = String(describing: project["name"] ?? "")
-                        .trimmingCharacters(in: .whitespacesAndNewlines)
-                    return name.isEmpty ? nil : name
-                }
-            )
-        ).sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+        let result = run("/usr/bin/python3", ["-B", script.path, "--desktop-project-names-json"])
+        guard result.status == 0,
+              let names = try? JSONDecoder().decode([String].self, from: Data(result.output.utf8)) else {
+            return []
+        }
+        return names.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
     }
 
     func writeConfig(_ config: [String: Any]) throws {

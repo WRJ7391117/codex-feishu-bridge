@@ -12,7 +12,7 @@ After the Bot connection passes, the first-connection assistant offers two paths
 
 The installed bridge prefers its bundled `lark-cli 1.0.92-codex-feishu.3`. It registers `card.action.trigger` with the SDK's card-action handler and returns a visible processing toast. The system CLI and bundled CLI share the same Profile and Keychain credentials.
 
-Source package `1.11.21 (build 101)` supersedes all earlier builds. Do not downgrade it or overwrite it with a different build carrying the same version.
+Source package `1.11.22 (build 102)` supersedes all earlier builds. Do not downgrade it or overwrite it with a different build carrying the same version.
 
 On current Desktop versions, Bridge prepares the official managed local app-server and selects the Desktop-supported shared connection for the next launch. After this upgrade, safely quit and reopen Codex Desktop once when ongoing work is saved. Both clients must use the same daemon; an independent CLI cannot acquire a Desktop-owned Task. Existing Tasks, permissions, Bot credentials, and project authorization are preserved. Older Desktop IPC remains supported.
 

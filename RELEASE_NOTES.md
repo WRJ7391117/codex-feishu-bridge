@@ -1,5 +1,11 @@
 # Release Notes
 
+## 1.11.22 (build 102)
+
+- Reads the current Codex Desktop Task catalog and project assignments when Desktop has migrated to `codex.db` and SQLite project state. Older installations still use the legacy files when the current files are absent.
+- Subscription cards and Mac project authorization use the same current project data. A temporary catalog error leaves subscriptions and selections in place and offers a retry. Archived and missing Tasks remain excluded.
+- Includes the previously deployed writer protection for observed Tasks. The observer only attaches to active Tasks and releases its subscription when a turn ends; existing read-only reconciliation covers idle or unloaded Tasks.
+
 ## 1.11.21 (build 101)
 
 - Repairs current Desktop compatibility with the official shared local app-server, including WebSocket-over-Unix proxy transport. Desktop and Bridge must share the daemon; an independent CLI process cannot take over a Desktop-owned Task. Existing installations need one safe Desktop restart after upgrade.

@@ -1704,7 +1704,18 @@ class RemoteFeatureTests(unittest.TestCase):
 
         subscriptions = self.bridge.load_state()["task_subscriptions"]["ou_admin"]
         self.assertIn("task-a", subscriptions)
-        self.assertIn("deepori · Home", json.dumps(card, ensure_ascii=False))
+        rendered = json.dumps(card, ensure_ascii=False)
+        self.assertIn("deepori · Home", rendered)
+        self.assertIn("暂时无法读取 Task 列表", rendered)
+        self.assertIn("刷新订阅列表", rendered)
+        self.assertNotIn("subscription_task_selector", rendered)
+        self.assertNotIn("取消全部订阅", rendered)
+
+        self.bridge.task_by_id.side_effect = sqlite3.OperationalError("catalog busy")
+        retry_card = self.bridge.task_subscriptions_card_for_state("ou_admin", self.bridge.load_state())
+        rendered = json.dumps(retry_card, ensure_ascii=False)
+        self.assertNotIn("尚未订阅任何 Task", rendered)
+        self.assertIn("task-a", self.bridge.load_state()["task_subscriptions"]["ou_admin"])
 
     def test_subscription_poll_falls_back_to_task_lookup_when_catalog_read_fails(self):
         task = self.tasks()[0]
