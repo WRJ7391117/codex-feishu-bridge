@@ -219,17 +219,25 @@ class SharedEventObserver:
                     subscribed.remove(task_id)
                 except Exception:
                     _LOG.exception("Could not unsubscribe a shared Codex event target")
-        for task_id in sorted(desired - subscribed):
+        for task_id in sorted(desired):
             if self._stopping():
                 return desired
             if (
-                not changed and task_id in failed_attempts
+                task_id not in subscribed and not changed and task_id in failed_attempts
                 and time.monotonic() - failed_attempts[task_id] < self._RESUME_RETRY_INTERVAL
             ):
                 continue
             try:
-                client.request("thread/resume", {"threadId": task_id, "excludeTurns": True})
-                subscribed.add(task_id)
+                thread = client.request("thread/read", {"threadId": task_id, "includeTurns": False})["thread"]
+                if thread["status"]["type"] != "active":
+                    if task_id in subscribed:
+                        client.request("thread/unsubscribe", {"threadId": task_id})
+                        subscribed.remove(task_id)
+                    failed_attempts.pop(task_id, None)
+                    continue
+                if task_id not in subscribed:
+                    client.request("thread/resume", {"threadId": task_id, "excludeTurns": True})
+                    subscribed.add(task_id)
                 failed_attempts.pop(task_id, None)
             except Exception:
                 # Retry only on state changes, with a per-target cooldown unless
@@ -313,6 +321,7 @@ class SharedEventObserver:
                             except Exception:
                                 _LOG.exception("Could not handle a shared Codex event")
                             if frame.get("method") in ("turn/completed", "thread/compacted"):
+                                desired = self._sync_targets(client, subscribed, desired, failed_attempts)
                                 self._reconcile(client)
                 except Exception:
                     if not self._stopping():

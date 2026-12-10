@@ -18,6 +18,8 @@ class FakeClient:
     def __init__(self, failed_targets=(), block_initialize=False):
         self.failed_targets = set(failed_targets)
         self.requests = []
+        self.metadata_reads = []
+        self.statuses = {}
         self.events = queue.Queue()
         self.closed = threading.Event()
         self.initializing = threading.Event()
@@ -35,6 +37,9 @@ class FakeClient:
             raise RuntimeError("closed")
 
     def request(self, method, params):
+        if method == "thread/read":
+            self.metadata_reads.append(params["threadId"])
+            return {"thread": {"status": {"type": self.statuses.get(params["threadId"], "active")}}}
         self.requests.append((method, params))
         if method == "thread/resume" and params["threadId"] in self.failed_targets:
             raise RuntimeError("target unavailable")
@@ -121,6 +126,45 @@ class SharedEventObserverTests(unittest.TestCase):
         client.events.put(frame)
         self.wait_for(lambda: frame in self.frames)
 
+    def test_idle_and_unloaded_targets_use_read_only_fallback_without_a_writer(self):
+        self.targets.add("task-b")
+        fake = FakeClient()
+        fake.statuses = {"task-a": "idle", "task-b": "notLoaded"}
+        client = self.start([fake])
+        self.wait_for(lambda: self.reconcile.call_count == 1)
+        self.barrier(client)
+        self.assertEqual(client.requests, [])
+        self.assertEqual(client.metadata_reads, ["task-a", "task-b"])
+        self.assertFalse(self.observer.connected)
+        self.replace_state('{"unrelated":"changed"}')
+        self.barrier(client)
+        self.assertEqual(client.requests, [])
+        self.assertFalse(self.observer.connected)
+
+    def test_completed_task_releases_writer_and_rejoins_only_when_active(self):
+        client = self.start()
+        self.wait_for(lambda: self.observer.connected)
+        client.statuses["task-a"] = "idle"
+        completed = {"method": "turn/completed", "params": {"threadId": "task-a"}}
+        client.events.put(completed)
+        self.barrier(client)
+        self.assertIn(completed, self.frames)
+        self.assertEqual(client.requests[-1], ("thread/unsubscribe", {"threadId": "task-a"}))
+        self.assertFalse(self.observer.connected)
+        self.assertEqual(self.reconcile.call_count, 2)
+        requests = list(client.requests)
+        self.replace_state('{"unrelated":"still-idle"}')
+        self.barrier(client)
+        self.assertEqual(client.requests, requests)
+        client.statuses["task-a"] = "active"
+        self.replace_state('{"unrelated":"running"}')
+        self.barrier(client)
+        self.assertEqual(client.requests[-1], (
+            "thread/resume", {"threadId": "task-a", "excludeTurns": True},
+        ))
+        self.assertTrue(self.observer.connected)
+        self.factory.assert_called_once()
+
     def test_add_and_remove_targets_reconcile_once_without_reconnecting(self):
         client = self.start()
         self.wait_for(lambda: self.observer.connected)
@@ -138,7 +182,7 @@ class SharedEventObserverTests(unittest.TestCase):
         self.assertEqual(self.reconcile.call_count, 2)
         self.assertIs(self.observer.client, client)
 
-    def test_state_changes_coalesce_and_unchanged_targets_send_no_rpc(self):
+    def test_state_changes_coalesce_and_unchanged_targets_do_not_resubscribe(self):
         entered, release = threading.Event(), threading.Event()
         self.addCleanup(release.set)
 
