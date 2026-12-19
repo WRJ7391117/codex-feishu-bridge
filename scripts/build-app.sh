@@ -54,7 +54,9 @@ fi
     "${build_dir}/promlight-helper-arm64" \
     "${build_dir}/promlight-helper-x86_64" \
     -output "${resources_dir}/bridge/promlight-helper"
-/usr/bin/lipo "${resources_dir}/bridge/promlight-helper" -verify_arch arm64 x86_64
+for arch in arm64 x86_64; do
+    /usr/bin/lipo "${resources_dir}/bridge/promlight-helper" -verify_arch "${arch}"
+done
 /bin/mkdir -p "${resources_dir}/CodexSkills"
 /bin/cp -R \
     "${project_dir}/skills/deepori-bridge-setup" \

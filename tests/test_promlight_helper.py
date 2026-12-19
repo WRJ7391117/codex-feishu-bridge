@@ -82,7 +82,8 @@ class PromLightHelperTests(unittest.TestCase):
         )
         self.assertIn("promlight-helper-arm64", build)
         self.assertIn("promlight-helper-x86_64", build)
-        self.assertIn('promlight-helper" -verify_arch arm64 x86_64', build)
+        self.assertIn("for arch in arm64 x86_64; do", build)
+        self.assertIn('promlight-helper" -verify_arch "${arch}"', build)
         self.assertIn('"${support_dir}/promlight-helper" 755', installer)
         self.assertIn('"promlight-helper": "promlight-helper"', app_source)
 

@@ -499,8 +499,18 @@ private final class BridgeController: @unchecked Sendable {
         }
     }
 
+    private func desktopHandoffs(_ state: [String: Any]) -> (waiting: Int, running: Int) {
+        let recoveries = state["recoverable_runs"] as? [String: [String: Any]] ?? [:]
+        var waiting = 0, running = 0
+        for (id, entry) in recoveries where entry["backend"] as? String == "desktop-queue" {
+            if id.hasPrefix("pending:") { waiting += 1 } else { running += 1 }
+        }
+        return (waiting, running)
+    }
+
     func healthSnapshot() -> BridgeHealthSnapshot {
         let state = readJSONObject(at: stateURL)
+        let handoffs = desktopHandoffs(state)
         let runtime = readJSONObject(at: runtimeStatusURL)
         let pendingInputs = (state["pending_inputs"] as? [Any])?.count ?? 0
         let pendingDeliveries = (state["pending_replies"] as? [Any])?.count ?? 0
@@ -539,8 +549,8 @@ private final class BridgeController: @unchecked Sendable {
         }
         return BridgeHealthSnapshot(
             activeConsumers: (runtime["active_consumers"] as? NSNumber)?.intValue ?? 0,
-            activeRuns: (runtime["active_runs"] as? NSNumber)?.intValue ?? 0,
-            pendingInputs: pendingInputs,
+            activeRuns: ((runtime["active_runs"] as? NSNumber)?.intValue ?? 0) + handoffs.running,
+            pendingInputs: pendingInputs + handoffs.waiting,
             pendingDeliveries: pendingDeliveries,
             pendingTaskCreations: pendingTaskCreations,
             maxConcurrentRuns: (runtime["max_concurrent_runs"] as? NSNumber)?.intValue
@@ -560,6 +570,9 @@ private final class BridgeController: @unchecked Sendable {
         if fileManager.fileExists(atPath: stateURL.path) {
             guard let data = try? Data(contentsOf: stateURL),
                   let state = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  (state["recoverable_runs"] == nil || state["recoverable_runs"] is [String: [String: Any]]),
+                  desktopHandoffs(state) == (0, 0),
+                  (state["claimed_inputs"] == nil || (state["claimed_inputs"] as? [String: Any])?.isEmpty == true),
                   (state["pending_inputs"] == nil || state["pending_inputs"] is [Any]),
                   (state["pending_replies"] == nil || state["pending_replies"] is [Any]),
                   (state["pending_task_creations"] == nil

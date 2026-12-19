@@ -1,3 +1,4 @@
+from contextlib import closing
 import json
 from pathlib import Path
 import sqlite3
@@ -19,7 +20,7 @@ class DatabaseHistoryTests(unittest.TestCase):
         self.bridge.LOG_PATH = root / "bridge.log"
         self.bridge.rollout_path_for_task = lambda task_id: root / "missing.jsonl"
         self.task = {"id": "task-db", "title": "Database Task", "project": "Paper"}
-        with sqlite3.connect(self.bridge.THREAD_HISTORY_DB) as connection:
+        with closing(sqlite3.connect(self.bridge.THREAD_HISTORY_DB)) as connection, connection:
             connection.executescript("""
                 CREATE TABLE thread_turns (
                     thread_id TEXT, turn_id TEXT, rollout_ordinal INTEGER,
@@ -34,7 +35,7 @@ class DatabaseHistoryTests(unittest.TestCase):
             """)
 
     def add_turn(self, turn_id, ordinal, status="completed", text="完整结果"):
-        with sqlite3.connect(self.bridge.THREAD_HISTORY_DB) as connection:
+        with closing(sqlite3.connect(self.bridge.THREAD_HISTORY_DB)) as connection, connection:
             connection.execute(
                 "INSERT OR REPLACE INTO thread_turns VALUES (?, ?, ?, ?, ?, ?)",
                 ("task-db", turn_id, ordinal, ordinal + 5 if status != "inProgress" else None,
@@ -50,7 +51,7 @@ class DatabaseHistoryTests(unittest.TestCase):
 
     def configure_history_mode(self, mode="paginated"):
         path = Path(self.directory.name) / "state.sqlite"
-        with sqlite3.connect(path) as connection:
+        with closing(sqlite3.connect(path)) as connection, connection:
             connection.execute("CREATE TABLE threads (id TEXT PRIMARY KEY, history_mode TEXT)")
             connection.execute("INSERT INTO threads VALUES (?, ?)", ("task-db", mode))
         self.bridge.state_db_path = lambda: path
@@ -89,6 +90,15 @@ class DatabaseHistoryTests(unittest.TestCase):
         self.assertEqual(snapshot["history_backend"], "database")
         self.assertEqual(self.bridge.new_task_subscription(self.task)["history_backend"], "database")
 
+    def test_history_mode_lookup_closes_the_read_only_database(self):
+        self.configure_history_mode()
+        connection = sqlite3.connect(self.bridge.state_db_path())
+        self.addCleanup(connection.close)
+        with mock.patch.object(self.bridge.sqlite3, "connect", return_value=connection):
+            self.assertEqual(self.bridge.task_history_backend("task-db"), "database")
+        with self.assertRaises(sqlite3.ProgrammingError):
+            connection.execute("SELECT 1")
+
     def test_legacy_history_retains_jsonl_authority(self):
         self.configure_history_mode("legacy")
         self.add_turn("new", 30)
@@ -96,10 +106,18 @@ class DatabaseHistoryTests(unittest.TestCase):
 
     def test_old_schema_without_history_mode_remains_compatible(self):
         path = Path(self.directory.name) / "old-state.sqlite"
-        with sqlite3.connect(path) as connection:
+        with closing(sqlite3.connect(path)) as connection, connection:
             connection.execute("CREATE TABLE threads (id TEXT PRIMARY KEY)")
         self.bridge.state_db_path = lambda: path
         self.assertEqual(self.bridge.task_history_backend("task-db"), "rollout")
+
+    def test_history_membership_retries_a_transient_open_error(self):
+        self.add_turn("new", 30)
+        with mock.patch.object(self.bridge.sqlite3, "connect", side_effect=[
+            sqlite3.OperationalError("unable to open database file"),
+            sqlite3.connect(self.bridge.THREAD_HISTORY_DB),
+        ]):
+            self.assertEqual(self.bridge.database_task_ids(["task-db"]), {"task-db"})
 
     def test_catalog_checks_database_history_once_for_all_tasks(self):
         self.add_turn("new", 30)

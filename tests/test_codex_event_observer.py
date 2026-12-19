@@ -165,6 +165,66 @@ class SharedEventObserverTests(unittest.TestCase):
         self.assertTrue(self.observer.connected)
         self.factory.assert_called_once()
 
+    def test_progress_rotates_checks_across_idle_and_active_targets(self):
+        self.targets = {f"task-{index:02}" for index in range(20)}
+        fake = FakeClient()
+        fake.statuses = {task: "idle" for task in self.targets}
+        client = self.start([fake])
+        self.wait_for(lambda: self.reconcile.call_count == 1)
+        self.assertEqual(client.metadata_reads, sorted(self.targets))
+
+        def check_progress_reads():
+            client.metadata_reads.clear()
+            for number in range(6):
+                self.replace_state('{"progress":%d}' % number)
+                self.barrier(client)
+            self.assertEqual(len(client.metadata_reads), 6)
+            self.assertEqual(len(set(client.metadata_reads)), 6)
+
+        check_progress_reads()
+        self.assertFalse(self.observer.connected)
+        client.statuses.clear()
+        for number in range(20):
+            self.replace_state('{"progress":%d}' % number)
+            self.barrier(client)
+        self.assertTrue(self.observer.connected)
+        check_progress_reads()
+        client.statuses["task-19"] = "idle"
+        client.events.put({"method": "turn/completed", "params": {"threadId": "task-19"}})
+        self.barrier(client)
+        self.assertEqual(client.metadata_reads[6:], ["task-19"])
+        self.assertFalse(self.observer.connected)
+
+    def test_status_event_checks_the_changed_task_without_a_terminal_event(self):
+        self.targets.add("task-b")
+        client = self.start()
+        self.wait_for(lambda: self.observer.connected)
+        client.metadata_reads.clear()
+        for status in ("idle", "active"):
+            client.statuses["task-b"] = status
+            client.events.put({"method": "thread/status/changed", "params": {
+                "threadId": "task-b", "status": {"type": status},
+            }})
+            self.barrier(client)
+            self.assertEqual(self.observer.connected, status == "active")
+        self.assertEqual(client.metadata_reads, ["task-b", "task-b"])
+
+    def test_failed_status_check_keeps_fallback_until_the_target_is_verified(self):
+        client = self.start()
+        self.wait_for(lambda: self.observer.connected)
+        with mock.patch.object(client, "request", side_effect=RuntimeError("read failed")):
+            client.events.put({"method": "thread/status/changed", "params": {
+                "threadId": "task-a", "status": {"type": "idle"},
+            }})
+            self.barrier(client)
+        self.assertFalse(self.observer.connected)
+        self.observer.request_reconciliation()
+        self.barrier(client)
+        self.assertFalse(self.observer.connected)
+        self.replace_state('{"progress":1}')
+        self.barrier(client)
+        self.assertTrue(self.observer.connected)
+
     def test_add_and_remove_targets_reconcile_once_without_reconnecting(self):
         client = self.start()
         self.wait_for(lambda: self.observer.connected)

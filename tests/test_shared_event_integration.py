@@ -150,7 +150,7 @@ class SharedEventIntegrationTests(unittest.TestCase):
         self.bridge._shared_codex_observer = SimpleNamespace(connected=connected)
         for name in (
             "expire_cli_fallbacks", "refresh_codex_usage", "write_runtime_status",
-            "retry_pending_replies", "start_pending_inputs", "retry_workflow_notifications",
+            "retry_pending_replies", "retry_workflow_notifications",
             "retry_workflow_recoveries", "retry_desktop_result_subscriptions",
             "retry_recoverable_runs", "poll_task_subscriptions", "poll_promlight_task_statuses",
         ):
@@ -166,6 +166,14 @@ class SharedEventIntegrationTests(unittest.TestCase):
         self.bridge.retry_recoverable_runs.assert_not_called()
         self.bridge.poll_task_subscriptions.assert_not_called()
         self.bridge.poll_promlight_task_statuses.assert_not_called()
+
+    def test_connected_maintenance_only_checks_due_desktop_handoffs(self):
+        self.bridge.save_state({"recoverable_runs": {"pending:input": {
+            "backend": "desktop-queue", "task": self.task, "next_check_at": 0,
+        }}})
+        self.maintenance_once(connected=True)
+        self.bridge.retry_recoverable_runs.assert_called_once_with(mock.ANY, desktop_queue_only=True)
+        self.bridge.poll_task_subscriptions.assert_not_called()
 
     def test_disconnected_maintenance_retains_bounded_recovery_fallback(self):
         self.maintenance_once(connected=False)

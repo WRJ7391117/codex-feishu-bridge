@@ -56,8 +56,10 @@ if [[ -z "${expected_build}" ]]; then
     exit 2
 fi
 /usr/bin/codesign --verify --deep --strict "${staged_app}"
-/usr/bin/lipo "${staged_app}/Contents/MacOS/CodexFeishuBridge" -verify_arch arm64 x86_64
-/usr/bin/lipo "${staged_app}/Contents/Resources/bridge/promlight-helper" -verify_arch arm64 x86_64
+for arch in arm64 x86_64; do
+    /usr/bin/lipo "${staged_app}/Contents/MacOS/CodexFeishuBridge" -verify_arch "${arch}"
+    /usr/bin/lipo "${staged_app}/Contents/Resources/bridge/promlight-helper" -verify_arch "${arch}"
+done
 
 destination_version_before="$(bundle_value CFBundleShortVersionString "${destination}")"
 destination_build_before="$(bundle_value CFBundleVersion "${destination}")"

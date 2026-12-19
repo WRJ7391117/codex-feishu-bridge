@@ -1,3 +1,6 @@
+import fcntl
+import json
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -183,6 +186,554 @@ class AppServerBackendTests(unittest.TestCase):
         self.client.request.assert_called_once_with("turn/interrupt", {"threadId": "task-original", "turnId": "turn-1"}, timeout=10)
         self.client.close.assert_not_called()
 
+    def desktop_queue_run(self, *, error=None):
+        b = self.bridge
+        b.save_state({"authorized_chats": {"ou_admin": ["oc_test"]}})
+        run = self.registered_run()
+        b.task_by_id = mock.Mock(return_value=run["task"])
+        b.patch_card = mock.Mock(return_value=True)
+        b.update_current_status_card = mock.Mock()
+        b.reply_or_queue = mock.Mock(return_value=True)
+        b.codex_writer_locked = mock.Mock(return_value=True)
+        b.run_codex_via_desktop = mock.Mock(return_value=("unavailable", "ipc-not-listening", []))
+        captured = {}
+
+        def request(method, params=None, **kwargs):
+            if method == "thread/resume":
+                self.reject_writer()
+            if method == "thread/queue/add":
+                captured.update(params)
+                journal = b.load_state()["recoverable_runs"]
+                self.assertEqual(list(journal), ["pending:" + params["clientUserMessageId"]])
+                if error:
+                    raise error
+                return {"queuedSubmission": {"id": "q1", **params}}
+            return self.request(method, params, **kwargs)
+
+        self.client.request.side_effect = request
+        b.process_message_run(run, "hello", [], [], "", "text")
+        self.assertEqual(captured.get("threadId"), "task-original")
+        self.assertEqual(captured["input"][0]["text"], "hello")
+        return run, captured
+
+    def test_writer_routes_text_once_and_waits_for_exact_turn_before_reply(self):
+        b = self.bridge
+        run, captured = self.desktop_queue_run()
+        self.assertFalse(b.load_state().get("pending_inputs"))
+        self.assertNotIn("hello", json.dumps(b.load_state()["recoverable_runs"]))
+        b.reply_or_queue.assert_not_called()
+        card = json.dumps(b.patch_card.call_args.args[1], ensure_ascii=False)
+        self.assertIn("等待执行", card)
+        self.assertNotIn("stop_run", card)
+        self.assertIn("排队：1", json.dumps(b.current_status_card_for_user("ou_admin", run["task"]), ensure_ascii=False))
+        self.assertFalse(b.claim_active_run(b.new_run("ou_admin", "oc_test", "om_next", run["task"], [], [])))
+        self.recovery_fixture(run)
+        created = next(iter(b.load_state()["recoverable_runs"].values()))["created_at"]
+        self.client.request.side_effect = None
+        self.client.request.return_value = {"data": [{"id": "other", "items": [
+            {"type": "userMessage", "clientId": "other-message"}
+        ]}]}
+        self.assertTrue(b.retry_recoverable_runs(now=created))
+        b.deliver_desktop_sync_result.assert_not_called()
+        self.client.request.return_value = {"data": [self.matching_terminal(captured)["params"]["turn"]]}
+        b.advance_task_turn = mock.Mock(side_effect=[
+            {"status": "running"}, {"status": "completed", "message": "done", "images": []},
+        ])
+        self.assertTrue(b.retry_recoverable_runs(now=created + 4))
+        self.assertIn("运行中：1", json.dumps(b.current_status_card_for_user("ou_admin", run["task"]), ensure_ascii=False))
+        self.assertTrue(b.retry_recoverable_runs(now=created + 6))
+        self.assertFalse(b.retry_recoverable_runs(now=created + 7))
+        b.deliver_desktop_sync_result.assert_called_once()
+        call = b.deliver_desktop_sync_result.call_args
+        self.assertEqual(call.args[:3], ("ou_admin", run["task"], "om_progress"))
+        self.assertEqual(call.kwargs["reply_message_id"], "om_source")
+        self.assertEqual(call.kwargs["result_label"], "已完成")
+        self.assertTrue(b.claim_active_run(b.new_run("ou_admin", "oc_test", "om_next", run["task"], [], [])))
+        methods = [call.args[0] for call in self.client.request.call_args_list]
+        self.assertEqual(methods.count("thread/queue/add"), 1)
+        self.assertNotIn("turn/start", methods)
+        self.assertNotIn("thread/queue/start", methods)
+
+    def test_queue_add_timeout_reconciles_without_resubmission(self):
+        b = self.bridge
+        run, captured = self.desktop_queue_run(error=b.AppServerError("timeout", request_sent=True))
+        self.assertFalse(b.load_state().get("pending_inputs"))
+        self.assertIn("确认", json.dumps(b.patch_card.call_args.args[1], ensure_ascii=False))
+        self.recovery_fixture(run)
+        b.handle_shared_codex_event(self.matching_terminal(captured))
+        b.advance_task_turn = mock.Mock(return_value={"status": "completed", "message": "done"})
+        self.assertTrue(b.retry_recoverable_runs())
+        b.deliver_desktop_sync_result.assert_called_once()
+        self.assertEqual([c.args[0] for c in self.client.request.call_args_list].count("thread/queue/add"), 1)
+
+    def test_unsupported_native_queue_keeps_original_local_message(self):
+        b = self.bridge
+        self.desktop_queue_run(error=b.AppServerError("unsupported", request_sent=True,
+                                                    server_error={"code": -32601}))
+        self.assertFalse(b.load_state().get("recoverable_runs"))
+        self.assertEqual(b.load_state()["pending_inputs"][0]["content"], "hello")
+
+    def test_only_resume_a_matching_queue_after_writer_exits(self):
+        b = self.bridge
+        run, captured = self.desktop_queue_run()
+        self.recovery_fixture(run)
+        b.codex_writer_locked.return_value = False
+        self.client.request.reset_mock()
+        head = {"id": "q2", "clientUserMessageId": "different"}
+
+        def request(method, params=None, **kwargs):
+            if method == "thread/queue/list":
+                return {"data": [head]}
+            if method == "thread/turns/list":
+                return {"data": []}
+            self.assertEqual(method, "thread/resume")
+            self.assertEqual(params["threadId"], run["task"]["id"])
+            return self.resumed
+
+        self.client.request.side_effect = request
+        with mock.patch.object(b, "shared_codex_socket_available", return_value=True):
+            b.retry_recoverable_runs(force=True)
+            self.assertNotIn("thread/resume", [c.args[0] for c in self.client.request.call_args_list])
+            head["clientUserMessageId"] = captured["clientUserMessageId"]
+            b.retry_recoverable_runs(force=True)
+        self.assertEqual([c.args[0] for c in self.client.request.call_args_list].count("thread/resume"), 1)
+        b.deliver_desktop_sync_result.assert_not_called()
+        self.assertTrue(b.load_state()["recoverable_runs"])
+
+    def test_subscription_before_queue_match_defers_only_senders_delivery(self):
+        b = self.bridge
+        run, captured = self.desktop_queue_run()
+        self.recovery_fixture(run)
+        b.ALLOWED_USERS["ou_other"] = {"*"}
+        b.recent_tasks = mock.Mock(return_value=[run["task"]])
+        b.task_history_backend = mock.Mock(return_value="database")
+        b.rollout_path_for_task = mock.Mock(return_value=None)
+        b.scan_database_subscription = mock.Mock(side_effect=lambda _id, entry: {
+            "available": True, "cursor_offset": 1, "history_backend": "database",
+            "deliveries": [] if entry.get("cursor_offset") else [{"turn_id": "turn-1", "cursor_offset": 1}],
+        })
+        b.deliver_task_subscription_result = mock.Mock(return_value=True)
+        state = b.load_state()
+        state["task_subscriptions"] = {
+            user: {"task-original": {"cursor_offset": 0, "history_backend": "database"}}
+            for user in ("ou_admin", "ou_other")
+        }
+        b.save_state(state)
+        b.poll_task_subscriptions()
+        self.assertEqual(b.load_state()["task_subscriptions"]["ou_admin"]["task-original"]["cursor_offset"], 0)
+        b.handle_shared_codex_event(self.matching_terminal(captured))
+        b.poll_task_subscriptions()
+        b.deliver_task_subscription_result.assert_called_once()
+        self.assertEqual(b.deliver_task_subscription_result.call_args.args[0], "ou_other")
+        self.assertEqual(b.load_state()["task_subscriptions"]["ou_admin"]["task-original"]["cursor_offset"], 1)
+
+    def test_native_queue_restart_replay_does_not_follow_a_new_selection(self):
+        b = self.bridge
+        run, _ = self.desktop_queue_run()
+        state = b.load_state()
+        state["selected"] = {"ou_admin": "different-task"}
+        state.pop("processed_events", None)
+        state.pop("processed", None)
+        b.save_state(state)
+        b.recover_unready_inputs()
+        b._handle_message_event_once = mock.Mock()
+        b.handle_message_event({"message_id": run["source_message_id"]})
+        b._handle_message_event_once.assert_not_called()
+        self.assertFalse(b.load_state().get("pending_inputs"))
+
+    def test_recovery_sends_text_without_waiting_for_missing_progress_card(self):
+        b = self.bridge
+        run, captured = self.desktop_queue_run()
+        self.recovery_fixture(run)
+        b.handle_shared_codex_event(self.matching_terminal(captured))
+        state = b.load_state()
+        state["recoverable_runs"]["turn-1"]["progress_message_id"] = ""
+        b.save_state(state)
+        b.advance_task_turn = mock.Mock(return_value={"status": "completed", "message": "answer"})
+        b.reply_card_message = mock.Mock(return_value=(False, None))
+        b.retry_recoverable_runs(force=True)
+        b.deliver_desktop_sync_result.assert_called_once()
+        self.assertEqual(b.deliver_desktop_sync_result.call_args.kwargs["reply_message_id"], "om_source")
+        self.assertFalse(b.load_state()["recoverable_runs"])
+        self.assertEqual(b.desktop_queue_slots(b.load_state()), 0)
+        self.assertEqual(len(b.load_state()["pending_replies"]), 1)
+        b.reply_card_message.assert_not_called()
+
+    def test_pending_queue_detects_manual_sync_for_same_turn_only(self):
+        b = self.bridge
+        run, captured = self.desktop_queue_run()
+        self.recovery_fixture(run)
+        b.latest_task_turn.return_value = {"turn_id": "turn-1", "status": "running"}
+        b.confirm_desktop_sync("ou_admin", run["task"], "event", "om_manual", "oc_test")
+        b.advance_task_turn = mock.Mock(return_value={"status": "completed", "message": "done"})
+        b.retry_desktop_result_subscriptions(force=True)
+        b.deliver_desktop_sync_result.assert_not_called()
+        b.handle_shared_codex_event(self.matching_terminal(captured))
+        self.assertNotIn("ou_admin", b.load_state().get("desktop_result_subscriptions", {}))
+        b.retry_recoverable_runs(force=True)
+        b.deliver_desktop_sync_result.assert_called_once()
+        self.assertEqual(b.deliver_desktop_sync_result.call_args.kwargs["reply_message_id"], "om_source")
+
+    def test_manual_sync_of_previous_turn_still_works_during_queue_wait(self):
+        b = self.bridge
+        run, _ = self.desktop_queue_run()
+        self.recovery_fixture(run)
+        b.confirm_desktop_sync("ou_admin", run["task"], "event", "om_manual", "oc_test")
+        b.deliver_desktop_sync_result.assert_called_once()
+        self.assertEqual(b.deliver_desktop_sync_result.call_args.args[2], "om_manual")
+
+    def test_completed_handoff_does_not_race_immediate_manual_sync(self):
+        b = self.bridge
+        run, captured = self.desktop_queue_run()
+        self.recovery_fixture(run)
+        b.latest_task_turn.return_value = {"turn_id": "turn-1", "status": "completed", "message": "done"}
+        b.confirm_desktop_sync("ou_admin", run["task"], "event", "om_manual", "oc_test")
+        b.deliver_desktop_sync_result.assert_not_called()
+        b.handle_shared_codex_event(self.matching_terminal(captured))
+        b.advance_task_turn = mock.Mock(return_value=b.latest_task_turn.return_value)
+        b.retry_recoverable_runs(force=True)
+        b.deliver_desktop_sync_result.assert_called_once()
+        self.assertEqual(b.deliver_desktop_sync_result.call_args.kwargs["reply_message_id"], "om_source")
+
+    def test_manual_card_patch_during_automatic_delivery_updates_both_cards_once(self):
+        b = self.bridge
+        run, captured = self.desktop_queue_run()
+        self.recovery_fixture(run)
+        b.latest_task_turn.return_value = {"turn_id": "turn-1", "status": "completed", "message": "done"}
+        b.advance_task_turn = mock.Mock(return_value=b.latest_task_turn.return_value)
+
+        def complete_during_patch(*args, **kwargs):
+            b.patch_card.side_effect = None
+            b.handle_shared_codex_event(self.matching_terminal(captured))
+            b.retry_recoverable_runs(force=True)
+            return True
+
+        b.patch_card.side_effect = complete_during_patch
+        b.confirm_desktop_sync("ou_admin", run["task"], "event", "om_manual", "oc_test")
+        b.retry_desktop_result_subscriptions(force=True)
+        b.deliver_desktop_sync_result.assert_called_once()
+        self.assertFalse(b.load_state().get("desktop_result_subscriptions"))
+        self.assertIn("已找到结果", json.dumps(b.patch_card.call_args.args[1], ensure_ascii=False))
+        # A subsequent explicit request is allowed to fetch the same answer.
+        b.confirm_desktop_sync("ou_admin", run["task"], "event2", "om_later", "oc_test")
+        self.assertEqual(b.deliver_desktop_sync_result.call_count, 2)
+
+    def test_completed_manual_snapshot_survives_different_queue_owner(self):
+        b = self.bridge
+        run, captured = self.desktop_queue_run()
+        self.recovery_fixture(run)
+        b.latest_task_turn.return_value = {
+            "turn_id": "other", "status": "completed", "message": "other result", "cursor_offset": 90,
+        }
+        b.confirm_desktop_sync("ou_admin", run["task"], "event", "om_manual", "oc_test")
+        b.handle_shared_codex_event(self.matching_terminal(captured))
+        b.advance_task_turn = mock.Mock(return_value={"status": "running"})
+        b.retry_desktop_result_subscriptions(force=True)
+        b.deliver_desktop_sync_result.assert_called_once()
+        self.assertEqual(b.deliver_desktop_sync_result.call_args.args[3]["message"], "other result")
+        b.advance_task_turn.assert_not_called()
+
+    def test_manual_sync_joins_confirmed_normal_recovery_without_second_reply(self):
+        b = self.bridge
+        b.save_state({"authorized_chats": {"ou_admin": ["oc_test"]}})
+        run = self.registered_run()
+        b.latest_task_turn.return_value = {"turn_id": "turn-1", "status": "completed", "message": "done"}
+        b.set_run_turn_id(run, "turn-1")
+        self.recovery_fixture(run)
+        b.patch_card = mock.Mock(return_value=True)
+        b.confirm_desktop_sync("ou_admin", run["task"], "event", "om_manual", "oc_test")
+        b.retry_recoverable_runs(force=True)
+        b.deliver_desktop_sync_result.assert_called_once()
+        self.assertEqual(b.deliver_desktop_sync_result.call_args.kwargs["reply_message_id"], "om_source")
+        self.assertEqual(b.patch_card.call_args.args[0], "om_manual")
+        self.assertIn("已找到结果", json.dumps(b.patch_card.call_args.args[1], ensure_ascii=False))
+
+    def test_pending_manual_sync_does_not_follow_a_task_to_another_project(self):
+        b = self.bridge
+        b.save_state({"authorized_chats": {"ou_admin": ["oc_test"]}})
+        task = {"id": "task", "title": "Original", "project": "old"}
+        b.latest_task_turn.return_value = {"turn_id": "turn-1", "status": "running"}
+        b.patch_card = mock.Mock(return_value=True)
+        b.task_by_id = mock.Mock(return_value=task)
+        b.confirm_desktop_sync("ou_admin", task, "event", "om_manual", "oc_test")
+        self.assertIn("ou_admin", b.load_state()["desktop_result_subscriptions"])
+        b.task_by_id.return_value = {**task, "project": "new"}
+        b.advance_task_turn = mock.Mock(return_value={"status": "completed", "message": "private"})
+        b.reply_or_queue = mock.Mock(return_value=True)
+        b.deliver_desktop_sync_result = mock.Mock()
+        b.retry_desktop_result_subscriptions(force=True)
+        b.deliver_desktop_sync_result.assert_not_called()
+        self.assertFalse(b.load_state()["desktop_result_subscriptions"])
+
+    def test_shared_pending_history_checked_once_even_on_transport_error(self):
+        b = self.bridge
+        run, _, _, _ = self.pending_start()
+        self.recovery_fixture(run)
+        b.poll_task_subscriptions = mock.Mock()
+        b.poll_promlight_task_statuses = mock.Mock()
+        b.reconcile_pending_submission = mock.Mock(side_effect=["", OSError("disconnected")])
+        for count in (1, 2):
+            b.reconcile_shared_codex_results()
+            self.assertEqual(b.reconcile_pending_submission.call_count, count)
+            self.assertEqual(b.poll_task_subscriptions.call_count, count)
+
+    def test_malformed_jsonl_and_retry_time_do_not_hide_completed_turn(self):
+        b = self.bridge
+        run, captured = self.desktop_queue_run()
+        self.recovery_fixture(run)
+        b.handle_shared_codex_event(self.matching_terminal(captured))
+        state = b.load_state()
+        state["recoverable_runs"]["turn-1"]["next_check_at"] = "bad"
+        b.save_state(state)
+        path = b.STATE_PATH.parent / "events.jsonl"
+        path.write_text('null\n{"payload":{"type":"task_started","turn_id":"turn-1"}}\n'
+                        '[]\n{"payload":{"type":"task_complete","turn_id":"turn-1","last_agent_message":"ok"}}\nnull\n')
+        b.rollout_path_for_task = lambda _: path
+        b.task_history_backend = lambda _: "rollout"
+        self.assertEqual(b.latest_rollout_turn(path)["message"], "ok")
+        self.assertEqual(b.scan_task_subscription_rollout(path, 0)["deliveries"][0]["message"], "ok")
+        self.assertTrue(b.start_pending_inputs())
+        self.assertTrue(b.retry_recoverable_runs())
+        self.assertEqual(b.deliver_desktop_sync_result.call_args.args[3]["message"], "ok")
+        self.assertEqual(b.desktop_queue_slots(b.load_state()), 0)
+
+    def test_damaged_recovery_is_deferred_without_blocking_healthy_result(self):
+        b = self.bridge
+        run, captured = self.desktop_queue_run()
+        self.recovery_fixture(run)
+        b.handle_shared_codex_event(self.matching_terminal(captured))
+        state = b.load_state()
+        first = state["recoverable_runs"]["turn-1"]
+        state["recoverable_runs"]["turn-2"] = {
+            **first, "turn_id": "turn-2", "task": {**run["task"], "id": "other-task"},
+            "source_message_id": "om_other", "progress_message_id": "om_other_progress",
+        }
+        b.save_state(state)
+        b.task_by_id.side_effect = lambda task_id, user: {**run["task"], "id": task_id}
+        b.advance_task_turn = mock.Mock(side_effect=[ValueError("malformed item"), {"status": "completed"}])
+        b.poll_task_subscriptions = mock.Mock()
+        b.poll_promlight_task_statuses = mock.Mock()
+        b.reconcile_shared_codex_results()
+        b.deliver_desktop_sync_result.assert_called_once()
+        self.assertEqual(b.deliver_desktop_sync_result.call_args.kwargs["reply_message_id"], "om_other")
+        self.assertGreater(b.load_state()["recoverable_runs"]["turn-1"]["next_check_at"], first["created_at"])
+
+    def test_update_drain_recovers_prior_submission_and_starts_waiting_input(self):
+        b = self.bridge
+        run, _, captured, _ = self.pending_start()
+        self.recovery_fixture(run)
+        state = b.load_state()
+        state["pending_inputs"] = [{
+            "queue_id": "queued", "user_id": "ou_admin", "chat_id": "oc_test",
+            "task": run["task"], "source_message_id": "om_next", "content": "next",
+            "progress_message_id": "om_queued", "ready": True,
+        }]
+        b.save_state(state)
+        self.client.request.side_effect = None
+        self.client.request.return_value = {"data": [self.matching_terminal(captured)["params"]["turn"]]}
+        b.patch_card = mock.Mock(return_value=True)
+        b.refresh_accepted_input_status = mock.Mock()
+        b.refresh_queued_cards = mock.Mock()
+        b.process_message_run = mock.Mock()
+        b.advance_task_turn = mock.Mock(return_value={"status": "completed", "message": "ok"})
+        b.request_update_quiesce(0, None)
+        with mock.patch.object(b._shutdown_event, "wait", side_effect=lambda _: b._shutdown_event.set()):
+            b.maintenance_loop(b.queue.Queue())
+        b.deliver_desktop_sync_result.assert_called_once()
+        self.assertFalse(b.load_state()["recoverable_runs"])
+        worker_run, = b._active_runs.values()
+        worker_run["worker"].join(2)
+        b.process_message_run.assert_called_once()
+        self.assertEqual(b.process_message_run.call_args.args[1], "next")
+        self.assertEqual(b._tracked_operations, 0)
+
+    def test_manual_sync_does_not_reauthorize_a_revoked_or_mismatched_chat(self):
+        b = self.bridge
+        run, _ = self.desktop_queue_run()
+        self.recovery_fixture(run)
+        b.patch_card.reset_mock()
+        b.save_state({
+            "card_contexts": {"om_manual": {"user_id": "ou_admin", "chat_id": "oc_test"}},
+            "authorized_chats": {"ou_admin": ["oc_other"]},
+        })
+        for chat in ("oc_test", "oc_other", ""):
+            b.confirm_desktop_sync("ou_admin", run["task"], "event", "om_manual", chat)
+        b.patch_card.assert_not_called()
+        b.deliver_desktop_sync_result.assert_not_called()
+        self.assertEqual(b.load_state()["authorized_chats"]["ou_admin"], ["oc_other"])
+
+    def test_writer_queue_blocks_update_and_finishes_during_drain(self):
+        b = self.bridge
+        run, captured = self.desktop_queue_run()
+        self.recovery_fixture(run)
+        events = b.queue.Queue()
+        self.assertFalse(b.update_quiesce_ready(events))
+        b.handle_shared_codex_event(self.matching_terminal(captured))
+        self.assertFalse(b.update_quiesce_ready(events))
+        b.advance_task_turn = mock.Mock(return_value={"status": "completed", "message": "ok"})
+        b.request_update_quiesce(0, None)
+        with mock.patch.object(b._shutdown_event, "wait", side_effect=lambda _: b._shutdown_event.set()):
+            b.maintenance_loop(events)
+        b.deliver_desktop_sync_result.assert_called_once()
+        self.assertTrue(b.update_quiesce_ready(events))
+
+    def test_queued_turn_ownership_uses_same_retention_as_regular_turns(self):
+        b = self.bridge
+        run, captured = self.desktop_queue_run()
+        self.recovery_fixture(run)
+        state = b.load_state()
+        state["bridge_turns"] = [str(i) for i in range(200)]
+        state["bridge_turn_owners"] = dict.fromkeys(state["bridge_turns"], "ou_admin")
+        b.save_state(state)
+        b.handle_shared_codex_event(self.matching_terminal(captured))
+        state = b.load_state()
+        self.assertEqual(set(state["bridge_turns"]), set(state["bridge_turn_owners"]))
+        self.assertEqual(len(state["bridge_turn_owners"]), 200)
+
+    def test_busy_recovery_does_not_starve_other_tasks(self):
+        b = self.bridge
+        run, captured = self.desktop_queue_run()
+        self.recovery_fixture(run)
+        b.handle_shared_codex_event(self.matching_terminal(captured))
+        state = b.load_state()
+        first = state["recoverable_runs"]["turn-1"]
+        state["recoverable_runs"]["turn-2"] = {
+            **first, "turn_id": "turn-2", "task": {**run["task"], "id": "other-task"},
+            "source_message_id": "om_other", "progress_message_id": "om_other_progress",
+        }
+        b.save_state(state)
+        b.task_by_id.side_effect = lambda task_id, user: {**run["task"], "id": task_id}
+        b.advance_task_turn = mock.Mock(side_effect=lambda task, turn, *_: {
+            "status": "running" if turn == "turn-1" else "completed", "message": "done",
+        })
+        b.retry_recoverable_runs(now=first["created_at"] + 2)
+        b.retry_recoverable_runs(now=first["created_at"] + 3.1)
+        b.deliver_desktop_sync_result.assert_called_once()
+        self.assertEqual(b.deliver_desktop_sync_result.call_args.kwargs["reply_message_id"], "om_other")
+        self.assertEqual(list(b.load_state()["recoverable_runs"]), ["turn-1"])
+
+    def test_native_queue_respects_global_limit_and_revocation(self):
+        b = self.bridge
+        run, captured = self.desktop_queue_run()
+        self.recovery_fixture(run)
+        b.MAX_CONCURRENT_RUNS = 1
+        other = b.new_run("ou_admin", "oc_test", "om_other", {**run["task"], "id": "other-task"}, [], [])
+        self.assertFalse(b.claim_active_run(other))
+        self.assertEqual(other["queue_reason"], "global_limit")
+        b.task_by_id.return_value = None
+        b.retry_recoverable_runs(force=True)
+        b.deliver_desktop_sync_result.assert_not_called()
+        self.assertFalse(b.load_state()["recoverable_runs"])
+        self.assertTrue(b.claim_active_run(other))
+
+    def test_writer_refusal_waits_quietly_for_release_then_submits_once(self):
+        b = self.bridge
+        run = self.registered_run()
+        b.patch_card = mock.Mock(return_value=True)
+        b.update_current_status_card = mock.Mock()
+        b.task_by_id = mock.Mock(return_value=run["task"])
+        b.codex_writer_locked = mock.Mock(return_value=True)
+        b.run_codex_via_desktop = mock.Mock(return_value=("unavailable", "ipc-not-listening", []))
+        b.start_tracked_thread = lambda target, args, name: target(*args)
+        b.save_state({"pending_task_settings": {"task-original": {"effort": "high"}}})
+        held = True
+
+        def request(method, params=None, **kwargs):
+            if method == "thread/resume" and held:
+                self.reject_writer()
+            return self.request(method, params, **kwargs)
+
+        self.client.request.side_effect = request
+        b.process_message_run(run, "test", [], [], "", "text")
+        queued = b.load_state()["pending_inputs"][0]
+        self.assertEqual(queued["queue_reason"], "writer_conflict")
+        card = json.dumps(b.build_queued_card(queued, 1), ensure_ascii=False)
+        self.assertIn("写入", card)
+        self.assertNotIn("请重开一次", card)
+        self.assertEqual(queued["source_message_id"], "om_source")
+        b.patch_card.reset_mock()
+        b.update_current_status_card.reset_mock()
+        for elapsed in (2, 15, 30, 45):
+            self.assertFalse(b.start_next_queued_input("task-original", queued["created_at"] + elapsed))
+        self.assertEqual(self.client.request.call_count, 2)
+        with mock.patch.object(b.time, "time", return_value=queued["created_at"] + 150):
+            self.assertTrue(b.start_next_queued_input("task-original"))
+        b.patch_card.assert_not_called()
+        b.update_current_status_card.assert_not_called()
+        self.assertEqual(b.load_state()["pending_inputs"][0]["queue_id"], queued["queue_id"])
+        held = False
+        b.codex_writer_locked.return_value = False
+        b.reply_or_queue = mock.Mock(return_value=True)
+        b.follow_result_task = mock.Mock(return_value=False)
+        b.restore_pending_task_name = mock.Mock()
+        b.schedule_user_task_identity_refresh = mock.Mock()
+        b.result_roots_for_task = mock.Mock(return_value=[])
+        self.assertTrue(b.start_next_queued_input("task-original", queued["created_at"] + 153))
+        self.assertEqual(b.load_state()["pending_inputs"], [])
+        self.assertEqual([x.args[0] for x in self.client.request.call_args_list].count("turn/start"), 1)
+
+    def test_writer_retry_keeps_attachment_queue_card_and_reuses_recovered_card(self):
+        b = self.bridge
+        b.reply_card_message = mock.Mock(return_value=(True, "om_restored"))
+        b.patch_card = mock.Mock(return_value=True)
+        b.update_current_status_card = mock.Mock()
+        b.download_input_image = mock.Mock(return_value=("local.png", ""))
+        b.start_tracked_thread = lambda target, args, name: target(*args)
+        b.task_by_id = mock.Mock(return_value=self.registered_run()["task"])
+        b._active_runs.clear()
+        b.codex_writer_locked = mock.Mock(return_value=None)
+        b.run_codex_via_desktop = mock.Mock(return_value=("unavailable", "ipc-not-listening", []))
+        self.client.request.side_effect = lambda method, *args, **kwargs: (
+            self.request(method) if method == "thread/read" else self.reject_writer()
+        )
+        b.save_state({"pending_inputs": [{
+            "queue_id": "pending", "task": b.task_by_id.return_value,
+            "source_message_id": "om_source", "chat_id": "oc_test", "user_id": "ou_admin",
+            "queue_reason": "writer_conflict", "image_keys": ["test_image"],
+        }]})
+        self.assertTrue(b.start_next_queued_input("task-original"))
+        entry = b.load_state()["pending_inputs"][0]
+        self.assertEqual(entry["progress_message_id"], "om_restored")
+        self.assertIn("cancel_queued_input", json.dumps(b.patch_card.call_args.args[1]))
+        b.patch_card.reset_mock()
+        self.assertTrue(b.start_next_queued_input("task-original", entry["available_at"]))
+        b.patch_card.assert_not_called()
+        b.reply_card_message.assert_called_once()
+
+    def reject_writer(self):
+        raise self.bridge.AppServerError("refused", request_sent=True, server_error={
+            "code": -32600, "message": "thread task-original already has an active writer",
+        })
+
+    def test_writer_metadata_is_not_a_write_conflict(self):
+        run = self.registered_run()
+        self.client.request.side_effect = self.bridge.AppServerError(
+            "invalid", request_sent=True,
+            server_error={"message": "invalid input", "data": {"field": "writer"}},
+        )
+        ok, text, _ = self.bridge.run_codex_via_app_server("task-original", "hello")
+        self.assertFalse(ok)
+        self.assertNotIn("正在运行", text)
+        self.assertFalse(run.get("writer_conflict"))
+
+    @unittest.skipUnless(sys.platform == "darwin", "Darwin F_GETLK layout")
+    def test_darwin_lock_probe_is_read_only_and_ignores_stale_files(self):
+        b = self.bridge
+        b.HOME = b.STATE_PATH.parent
+        folder = b.HOME / ".codex/thread-writer-locks"
+        folder.mkdir(parents=True)
+        task = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+        path = folder / (task + ".lock")
+        self.assertIsNone(b.codex_writer_locked(task))
+        self.assertFalse(path.exists())
+        with path.open("wb") as stream:
+            self.assertFalse(b.codex_writer_locked(task))
+            fcntl.flock(stream, fcntl.LOCK_EX)
+            self.assertTrue(b.codex_writer_locked(task))
+            self.assertTrue(b.codex_writer_locked(task))
+            self.assertIsNone(b.codex_writer_locked("../" + task))
+        self.assertFalse(b.codex_writer_locked(task))
+
     def test_running_task_is_not_resumed_or_started_again(self):
         self.client.request.side_effect = lambda *_args, **_kwargs: {"thread": {"id": "task-original", "status": {"type": "active"}}}
         result = self.bridge.run_codex_via_app_server("task-original", "hello")
@@ -358,6 +909,8 @@ class AppServerBackendTests(unittest.TestCase):
 
     def test_completion_event_before_start_ack_is_cleaned_after_normal_delivery(self):
         run = self.registered_run()
+        self.bridge.ALLOWED_CHAT_IDS = {"oc_test"}
+        self.bridge.task_by_id = mock.Mock(return_value=run["task"])
         self.bridge._shared_target_ids = {"task-original"}
         original = self.request
 

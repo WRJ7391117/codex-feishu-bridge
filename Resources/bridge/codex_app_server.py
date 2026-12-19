@@ -92,6 +92,10 @@ class AppServerClient:
     def __exit__(self, _type: Any, _value: Any, _traceback: Any) -> None:
         self.close()
 
+    @property
+    def shared_daemon(self) -> bool:
+        return self._websocket
+
     def initialize(
         self,
         client_info: dict[str, str] | None = None,

@@ -1,5 +1,12 @@
 # Release Notes
 
+## 1.11.23 (build 103)
+
+- Continue plain text on the original Task through the experimental Codex queue when another Desktop process holds the writer. Attachments and pending settings wait locally. A lost acknowledgement triggers reconciliation by message ID, without resubmission.
+- Preserve the local queue during worker handoff and cancellation. Recover confirmed turns after disconnection, release completed slots when cards fail, and avoid duplicate replies during manual handoff.
+- Recheck the original recipient, chat, Task, project and subscription before retrying delivery. Hold unverifiable legacy results locally. Keep long replies in order and images within their originating turn.
+- Count desktop handoffs in the Mac app, drain waiting work before updates, reduce redundant observer reads and verify both architectures individually during packaging and upgrades.
+
 ## 1.11.22 (build 102)
 
 - Reads the current Codex Desktop Task catalog and project assignments when Desktop has migrated to `codex.db` and SQLite project state. Older installations still use the legacy files when the current files are absent.

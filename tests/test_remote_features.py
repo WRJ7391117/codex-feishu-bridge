@@ -529,6 +529,7 @@ class RemoteFeatureTests(unittest.TestCase):
 
     def test_current_status_card_is_reused_per_user(self):
         self.bridge.save_state({"selected": {"ou_admin": "task-a"}})
+        self.bridge.task_by_id = mock.Mock(return_value=self.tasks()[0])
         self.bridge.recent_tasks = lambda user_id: self.tasks()
         self.bridge.patch_card = mock.Mock(return_value=True)
 
@@ -553,6 +554,7 @@ class RemoteFeatureTests(unittest.TestCase):
 
     def test_forced_current_status_card_is_sent_as_the_latest_message(self):
         task = self.tasks()[0]
+        self.bridge.task_by_id = mock.Mock(return_value=task)
         self.bridge.save_state(
             {
                 "selected": {"ou_admin": task["id"]},
@@ -1878,6 +1880,7 @@ class RemoteFeatureTests(unittest.TestCase):
 
     def test_failed_subscription_send_keeps_cursor_and_reuses_idempotency_kind(self):
         task = self.tasks()[0]
+        self.bridge.task_by_id = mock.Mock(return_value=task)
         rollout = Path(self.temporary.name) / "retry-subscription.jsonl"
         records = [
             {"type": "event_msg", "payload": {"type": "task_started", "turn_id": "retry-turn"}},
@@ -1928,6 +1931,8 @@ class RemoteFeatureTests(unittest.TestCase):
 
     def test_subscription_delivery_reuses_durable_image_audio_and_file_paths(self):
         task = self.tasks()[0]
+        self.bridge.task_by_id = mock.Mock(return_value=task)
+        self.bridge.save_state({"task_subscriptions": {"ou_admin": {task["id"]: {"task_id": task["id"]}}}})
         self.bridge.send_card = mock.Mock(
             return_value=(True, "oc_test", "om_subscription")
         )
@@ -1988,6 +1993,8 @@ class RemoteFeatureTests(unittest.TestCase):
 
     def test_complete_subscription_result_is_split_without_truncation(self):
         task = self.tasks()[0]
+        self.bridge.task_by_id = mock.Mock(return_value=task)
+        self.bridge.save_state({"task_subscriptions": {"ou_admin": {task["id"]: {"task_id": task["id"]}}}})
         result = "第一段结果。\n" + ("完整内容" * 40) + "\n最后一段。"
         self.bridge.MAX_REPLY_CHARS = 60
         self.bridge.reply = mock.Mock(return_value=True)
@@ -2024,24 +2031,30 @@ class RemoteFeatureTests(unittest.TestCase):
         self.bridge.reply = mock.Mock(side_effect=[True, False, True, True])
         self.bridge.set_reply_failure_reason("网络超时")
 
-        self.assertTrue(
-            self.bridge.reply_complete_result(
-                "om_subscription",
-                "A" * 45,
-                "final-task-subscription-turn",
+        task = self.tasks()[0]
+        self.bridge.task_by_id = mock.Mock(return_value=task)
+        self.bridge.save_state({"task_subscriptions": {"ou_admin": {task["id"]: {"task_id": task["id"]}}}})
+        self.bridge.ALLOWED_CHAT_IDS = {"oc_test"}
+        with self.bridge.result_delivery_scope("ou_admin", task, "oc_test", subscription=True):
+            self.assertFalse(
+                self.bridge.reply_complete_result(
+                    "om_subscription",
+                    "A" * 45,
+                    "final-task-subscription-turn",
+                )
             )
-        )
 
         pending = self.bridge.load_state()["pending_replies"]
-        self.assertEqual(len(pending), 1)
-        self.assertEqual(
-            pending[0]["kind"],
-            "final-task-subscription-turn-2",
-        )
-        self.assertTrue(
-            self.bridge.retry_pending_replies(now=time.time() + 10_000)
-        )
+        self.assertEqual(self.bridge.reply.call_count, 2)
+        self.assertEqual([item["kind"] for item in pending], [
+            "final-task-subscription-turn-2", "final-task-subscription-turn-3",
+        ])
+        for _ in pending:
+            self.assertTrue(self.bridge.retry_pending_replies(now=time.time() + 10_000))
         self.assertEqual(self.bridge.load_state()["pending_replies"], [])
+        self.assertEqual([call.args[2] for call in self.bridge.reply.call_args_list], [
+            f"final-task-subscription-turn-{n}" for n in (1, 2, 2, 3)
+        ])
 
     def test_revoked_user_or_archived_task_removes_subscription(self):
         task = self.tasks()[0]
@@ -2337,7 +2350,9 @@ class RemoteFeatureTests(unittest.TestCase):
         self.assertEqual(state["card_contexts"]["om_task_miller"]["type"], "tasks")
 
     def test_confirm_desktop_sync_subscribes_to_selected_running_task(self):
+        self.bridge.save_state({"authorized_chats": {"ou_admin": ["oc_test"]}})
         task = self.tasks()[0]
+        self.bridge.task_by_id = mock.Mock(return_value=task)
         rollout = Path(self.temporary.name) / "rollout.jsonl"
         rollout.write_text(
             json.dumps({"type": "event_msg", "payload": {"type": "task_started", "turn_id": "turn-running"}}) + "\n",
@@ -2369,6 +2384,7 @@ class RemoteFeatureTests(unittest.TestCase):
         self.assertIn("完成后结果会自动推送到这里", card["body"]["elements"][0]["content"])
 
     def test_confirm_desktop_sync_rejects_stale_task_after_current_task_changes(self):
+        self.bridge.save_state({"authorized_chats": {"ou_admin": ["oc_test"]}})
         current = self.tasks()[1]
         self.bridge.selected_task = lambda user_id, state: current
         self.bridge.rollout_path_for_task = lambda task_id: Path(self.temporary.name) / "missing"
@@ -2400,6 +2416,7 @@ class RemoteFeatureTests(unittest.TestCase):
 
     def test_desktop_sync_subscription_pushes_result_when_turn_completes(self):
         task = self.tasks()[0]
+        self.bridge.ALLOWED_CHAT_IDS = {"oc_test"}
         rollout = Path(self.temporary.name) / "rollout.jsonl"
         started = {"type": "event_msg", "payload": {"type": "task_started", "turn_id": "turn-running"}}
         rollout.write_text(json.dumps(started) + "\n", encoding="utf-8")
@@ -2708,7 +2725,9 @@ class RemoteFeatureTests(unittest.TestCase):
         )
 
     def test_confirm_desktop_sync_immediately_pushes_selected_completed_result(self):
+        self.bridge.save_state({"authorized_chats": {"ou_admin": ["oc_test"]}})
         task = self.tasks()[0]
+        self.bridge.task_by_id = mock.Mock(return_value=task)
         rollout = Path(self.temporary.name) / "rollout.jsonl"
         audio = Path(self.temporary.name) / "desktop.opus"
         audio.write_bytes(b"OggS\x00OpusHead\x01")
@@ -2757,7 +2776,9 @@ class RemoteFeatureTests(unittest.TestCase):
         )
 
     def test_desktop_sync_does_not_duplicate_a_run_already_owned_by_same_user(self):
+        self.bridge.save_state({"authorized_chats": {"ou_admin": ["oc_test"]}})
         task = self.tasks()[0]
+        self.bridge.task_by_id = mock.Mock(return_value=task)
         rollout = Path(self.temporary.name) / "rollout.jsonl"
         rollout.write_text(
             json.dumps({"type": "event_msg", "payload": {"type": "task_started", "turn_id": "turn-owned"}}) + "\n",
@@ -3905,6 +3926,25 @@ class RemoteFeatureTests(unittest.TestCase):
         self.assertEqual(command[command.index("--as") + 1], "bot")
         self.assertEqual(attachment["kind"], "file")
 
+    def test_catalog_error_before_acceptance_replies_and_after_acceptance_deduplicates(self):
+        b = self.bridge
+        b.reply = mock.Mock(return_value=True)
+        b.reply_card_message = mock.Mock(return_value=(True, "om_progress"))
+        b.start_tracked_thread = mock.Mock()
+        b.selected_task = mock.Mock(side_effect=sqlite3.OperationalError("unavailable"))
+        event = dict(chat_id="oc_test", chat_type="p2p", sender_id="ou_admin",
+                     sender_type="user", message_type="text", message_id="om_first", content="test")
+        b.handle_message_event(event)
+        self.assertIn("未提交", b.reply.call_args.args[1])
+        b.start_tracked_thread.assert_not_called()
+        b.selected_task = mock.Mock(return_value=self.tasks()[0])
+        b.update_current_status_card = mock.Mock(side_effect=sqlite3.OperationalError("unavailable"))
+        event["message_id"] = "om_second"
+        b.handle_message_event(event)
+        b.handle_message_event(event)
+        b.start_tracked_thread.assert_called_once()
+        self.assertTrue(b.processed_event_seen(b.load_state(), "om_second"))
+
     def test_message_handler_returns_while_task_runs(self):
         gate = threading.Event()
         self.bridge.selected_task = lambda user_id, state: self.tasks()[0]
@@ -3944,6 +3984,7 @@ class RemoteFeatureTests(unittest.TestCase):
 
     def test_completed_result_becomes_current_before_its_reply_is_sent(self):
         task_a, task_b = self.tasks()[:2]
+        self.bridge.ALLOWED_CHAT_IDS = {"oc_test"}
         state = self.bridge.load_state()
         state.setdefault("selected", {})["ou_admin"] = task_b["id"]
         self.bridge.save_state(state)
@@ -4074,6 +4115,39 @@ class RemoteFeatureTests(unittest.TestCase):
         self.assertEqual(calls, ["第一条", "第二条"])
         self.assertEqual(self.bridge.load_state().get("pending_inputs"), [])
         self.assertGreaterEqual(self.bridge.update_current_status_card.call_count, 2)
+
+    def test_new_input_cannot_bypass_a_pending_input_for_the_same_task(self):
+        first, other = self.tasks()[:2]
+        self.bridge.save_state({"pending_inputs": [
+            {"task": first, "ready": True, "available_at": time.time() + 15}
+        ]})
+        new = self.bridge.new_run("ou_admin", "oc_test", "om_new", first, [], [])
+        independent = self.bridge.new_run("ou_admin", "oc_test", "om_other", other, [], [])
+
+        self.assertFalse(self.bridge.claim_active_run(new))
+        self.assertEqual(new["queue_reason"], "same_task")
+        self.assertTrue(self.bridge.claim_active_run(independent))
+
+    def test_only_the_first_queued_input_per_task_can_be_started(self):
+        first, other = self.tasks()[:2]
+        base = {"user_id": "ou_admin", "chat_id": "oc_test", "task": first}
+        self.bridge.save_state({"pending_inputs": [
+            {**base, "queue_id": "head", "source_message_id": "om_first", "ready": False},
+            {**base, "queue_id": "tail", "source_message_id": "om_second", "ready": True},
+            {**base, "queue_id": "other", "source_message_id": "om_other", "task": other},
+        ]})
+        self.bridge.start_claimed_run = mock.Mock()
+        self.bridge.MAX_CONCURRENT_RUNS = 2
+
+        self.assertFalse(self.bridge.start_next_queued_input(first["id"], now=100))
+        self.bridge.update_pending_input("head", ready=True, available_at=115)
+        self.assertFalse(self.bridge.start_next_queued_input(first["id"], now=114))
+        self.assertTrue(self.bridge.start_next_queued_input(other["id"], now=114))
+        self.assertTrue(self.bridge.start_next_queued_input(first["id"], now=115))
+        started = [call.args[0]["source_message_id"]
+                   for call in self.bridge.start_claimed_run.call_args_list]
+        self.assertEqual(started, ["om_other", "om_first"])
+        self.assertEqual([q["queue_id"] for q in self.bridge.load_state()["pending_inputs"]], ["tail"])
 
     def test_queued_message_can_be_canceled_from_its_card(self):
         entry = {

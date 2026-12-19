@@ -2956,12 +2956,12 @@ class ReleaseVersionTests(unittest.TestCase):
     def test_release_version_and_build_are_unique(self):
         with (ROOT / "Resources/Info.plist").open("rb") as handle:
             info = plistlib.load(handle)
-        self.assertEqual(info["CFBundleShortVersionString"], "1.11.22")
-        self.assertEqual(info["CFBundleVersion"], "102")
+        self.assertEqual(info["CFBundleShortVersionString"], "1.11.23")
+        self.assertEqual(info["CFBundleVersion"], "103")
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
         release_notes = (ROOT / "RELEASE_NOTES.md").read_text(encoding="utf-8")
-        self.assertIn("1.11.22 (build 102)", readme)
-        self.assertIn("1.11.22 (build 102", release_notes)
+        self.assertIn("1.11.23 (build 103)", readme)
+        self.assertIn("1.11.23 (build 103", release_notes)
 
 
 class AppPromLightHomeTests(unittest.TestCase):
@@ -3008,14 +3008,15 @@ class AppPromLightHomeTests(unittest.TestCase):
 class AppUpdaterSafetyTests(unittest.TestCase):
     def test_helper_verifies_universal_binary_with_valid_lipo_order(self):
         helper = (ROOT / "Resources/bridge/app_update.sh").read_text(encoding="utf-8")
+        self.assertIn('for arch in arm64 x86_64; do', helper)
         self.assertIn(
             'lipo "${staged_app}/Contents/MacOS/CodexFeishuBridge" '
-            "-verify_arch arm64 x86_64",
+            '-verify_arch "${arch}"',
             helper,
         )
         self.assertIn(
             'lipo "${staged_app}/Contents/Resources/bridge/promlight-helper" '
-            "-verify_arch arm64 x86_64",
+            '-verify_arch "${arch}"',
             helper,
         )
 

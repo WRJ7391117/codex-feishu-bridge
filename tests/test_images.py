@@ -151,6 +151,60 @@ class ImageReplyTests(unittest.TestCase):
             self.assertEqual(clean, "完成")
             self.assertEqual(images, [])
 
+    def test_queued_rollout_filters_other_turns_and_keeps_legacy_images(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "history.jsonl"
+            images = [Path(directory) / f"test-{i}.png" for i in range(4)]
+            for image in images:
+                image.write_bytes(b"png")
+
+            def append(*events):
+                with path.open("a") as stream:
+                    for event in events:
+                        stream.write(json.dumps({"type": "event_msg", "payload": event}) + "\n")
+
+            append(
+                {"type": "image_generation_end", "saved_path": str(images[0])},
+                {"type": "task_started", "turn_id": "other"},
+                {"type": "image_generation_end", "saved_path": str(images[1])},
+                {"type": "task_complete", "turn_id": "other"},
+                {"type": "task_started", "turn_id": "own"},
+            )
+            b = self.bridge
+            first = b.advance_rollout_turn(path, "own", 0)
+            self.assertEqual(first["images"], [])
+            append(
+                {"type": "image_generation_end", "turn_id": "other", "saved_path": str(images[2])},
+                {"type": "image_generation_end", "saved_path": str(images[3])},
+                {"type": "task_complete", "turn_id": "own", "last_agent_message": "done"},
+            )
+            snapshots = [
+                b.advance_rollout_turn(path, "own", first["cursor_offset"]),
+                b.advance_rollout_turn(path, "own", 0),
+                b.latest_rollout_turn(path),
+                b.scan_task_subscription_rollout(path, 0)["deliveries"][-1],
+            ]
+            for result in snapshots:
+                self.assertEqual(result["images"], [str(images[3].resolve())])
+                self.assertEqual(result["message"], "done")
+
+    def test_ipc_connection_overlapping_previous_turn_does_not_copy_its_image(self):
+        with tempfile.TemporaryDirectory() as directory:
+            image = Path(directory) / "previous.png"
+            image.write_bytes(b"png")
+            rollout = Path(directory) / "rollout.jsonl"
+            with rollout.open("w") as stream:
+                stream.write('{"payload":{"type":"task_started","turn_id":"old"}}\n')
+                offset = stream.tell()
+                for event in (
+                    {"type": "image_generation_end", "saved_path": str(image)},
+                    {"type": "task_complete", "turn_id": "old"},
+                    {"type": "task_started", "turn_id": "new"},
+                    {"type": "task_complete", "turn_id": "new", "last_agent_message": "text"},
+                ):
+                    stream.write(json.dumps({"payload": event}) + "\n")
+            self.assertEqual(self.bridge.wait_for_desktop_turn(rollout, offset, "new"), (True, "text", []))
+
     def test_rollout_image_event_does_not_need_turn_id(self):
         with tempfile.TemporaryDirectory() as directory:
             image = Path(directory) / "generated.png"
@@ -425,7 +479,7 @@ class ImageReplyTests(unittest.TestCase):
     def test_image_event_reaches_selected_task_and_temporary_file_is_cleaned(self):
         self.bridge.ALLOWED_USERS.clear()
         self.bridge.ALLOWED_USERS["ou_admin"] = {"*"}
-        self.bridge.load_state = lambda: {}
+        self.bridge.load_state = lambda: {"authorized_chats": {"ou_admin": ["oc_test"]}}
         self.bridge.save_state = lambda state: None
         self.bridge.selected_task = lambda user_id, state: {
             "id": "task-id",

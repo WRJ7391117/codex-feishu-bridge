@@ -136,15 +136,19 @@ class AudioReplyTests(unittest.TestCase):
     def test_failed_audio_is_spooled_and_retried_by_audio_path(self):
         opus = self.audio("voice.opus")
 
-        self.assertTrue(
-            self.bridge.queue_pending_audio(
-                "om_test",
-                str(opus),
-                1,
-                "飞书 API 网络连接失败",
-                now=100,
+        task = {"id": "task-a", "project": "private"}
+        self.bridge.task_by_id = mock.Mock(return_value=task)
+        self.bridge.ALLOWED_CHAT_IDS = {"oc_test"}
+        with self.bridge.result_delivery_scope("ou_admin", task, "oc_test"):
+            self.assertTrue(
+                self.bridge.queue_pending_audio(
+                    "om_test",
+                    str(opus),
+                    1,
+                    "飞书 API 网络连接失败",
+                    now=100,
+                )
             )
-        )
         pending = self.bridge.load_state()["pending_replies"]
         spooled = Path(pending[0]["file"])
         self.assertEqual(pending[0]["operation"], "audio_reply")

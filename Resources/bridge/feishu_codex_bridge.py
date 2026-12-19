@@ -4,7 +4,8 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from contextlib import closing, nullcontext
+from contextlib import closing, contextmanager, nullcontext
+from contextvars import ContextVar
 import fcntl
 import hashlib
 import json
@@ -521,7 +522,7 @@ _quiesce_service_threads: list[threading.Thread] = []
 _ui_intent_lock = threading.Lock()
 _ui_intent_sequences: dict[str, int] = {}
 _identity_refresh_condition = threading.Condition()
-_identity_refresh_pending: dict[str, tuple[str, dict[str, str] | None, float]] = {}
+_identity_refresh_pending: dict[str, tuple[str, dict[str, str] | None, float, dict[str, Any] | None]] = {}
 _queued_card_refresh_pending: dict[str, float] = {}
 _active_runs_lock = threading.RLock()
 _active_runs: dict[str, dict[str, Any]] = {}
@@ -1657,7 +1658,7 @@ def write_runtime_status(active_runs: int | None = None) -> None:
     with _active_runs_lock:
         running = (
             sum(
-                run.get("outcome") in {"running", "approval"}
+                run.get("outcome") in {"running", "approval"} and not run.get("desktop_queue")
                 for run in _active_runs.values()
             )
             if active_runs is None
@@ -2064,7 +2065,7 @@ def task_history_backend(thread_id: str) -> str:
     path = state_db_path()
     if not path.is_file():
         return "rollout"
-    with sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=2) as connection:
+    with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=2)) as connection:
         columns = {row[1] for row in connection.execute("PRAGMA table_info(threads)")}
         if "history_mode" not in columns:
             return "rollout"
@@ -2079,6 +2080,10 @@ def database_task_exists(thread_id: str) -> bool:
 def database_task_ids(thread_ids: list[str]) -> set[str]:
     if not thread_ids or not THREAD_HISTORY_DB.is_file():
         return set()
+    return retry_sqlite_read(lambda: _read_database_task_ids(thread_ids))
+
+
+def _read_database_task_ids(thread_ids: list[str]) -> set[str]:
     connection = sqlite3.connect(
         f"file:{THREAD_HISTORY_DB}?mode=ro", uri=True, timeout=2
     )
@@ -2285,6 +2290,14 @@ def reverse_jsonl_lines(handle: Any, end_offset: int) -> Any:
         yield buffer
 
 
+def rollout_record(line: str | bytes) -> dict[str, Any]:
+    try:
+        record = json.loads(line)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return {}
+    return record if isinstance(record, dict) else {}
+
+
 def latest_rollout_turn(path: Path | None) -> dict[str, Any]:
     snapshot: dict[str, Any] = {
         "status": "none",
@@ -2300,17 +2313,15 @@ def latest_rollout_turn(path: Path | None) -> dict[str, Any]:
             complete_size = complete_jsonl_size(handle, path.stat().st_size)
             snapshot["cursor_offset"] = complete_size
             terminals: dict[str, tuple[str, str]] = {}
-            reverse_images: list[str] = []
+            reverse_images: list[tuple[str, str]] = []
             for line in reverse_jsonl_lines(handle, complete_size):
-                try:
-                    record = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                payload = record.get("payload")
+                payload = rollout_record(line).get("payload")
                 if not isinstance(payload, dict):
                     continue
                 event_type = str(payload.get("type") or "")
                 turn_id = str(payload.get("turn_id") or "")
+                if event_type in {"task_complete", "task_failed", "turn_aborted"} and turn_id:
+                    reverse_images.clear()
                 if event_type == "task_complete" and turn_id:
                     terminals.setdefault(
                         turn_id,
@@ -2329,8 +2340,8 @@ def latest_rollout_turn(path: Path | None) -> dict[str, Any]:
                         str(payload.get("saved_path") or ""),
                         trusted_local=True,
                     )
-                    if image is not None and image not in reverse_images:
-                        reverse_images.append(image)
+                    if image is not None:
+                        reverse_images.append((turn_id, image))
                 elif event_type == "task_started":
                     status, message = terminals.get(turn_id, ("running", ""))
                     snapshot.update(
@@ -2338,7 +2349,10 @@ def latest_rollout_turn(path: Path | None) -> dict[str, Any]:
                             "status": status,
                             "turn_id": turn_id,
                             "message": message,
-                            "images": list(reversed(reverse_images)),
+                            "images": list(dict.fromkeys(
+                                image for owner, image in reversed(reverse_images)
+                                if turn_id and (not owner or owner == turn_id)
+                            )),
                         }
                     )
                     return snapshot
@@ -2351,6 +2365,20 @@ def latest_rollout_turn(path: Path | None) -> dict[str, Any]:
             "cursor_offset": 0,
         }
     return snapshot
+
+
+def rollout_turn_at_offset(path: Path, offset: int) -> str:
+    """For an untagged image after a restart, find the last complete turn boundary."""
+    with path.open("rb") as stream:
+        for line in reverse_jsonl_lines(stream, offset):
+            payload = rollout_record(line).get("payload")
+            if not isinstance(payload, dict):
+                continue
+            if payload.get("type") == "task_started":
+                return str(payload.get("turn_id") or "")
+            if payload.get("type") in {"task_complete", "turn_aborted", "task_failed"}:
+                break
+    return ""
 
 
 def advance_rollout_turn(
@@ -2373,6 +2401,7 @@ def advance_rollout_turn(
         if path.stat().st_size < snapshot["cursor_offset"]:
             snapshot["status"] = "missing"
             return snapshot
+        active_turn: str | None = None
         with path.open("r", encoding="utf-8") as handle:
             handle.seek(snapshot["cursor_offset"])
             while True:
@@ -2385,15 +2414,20 @@ def advance_rollout_turn(
                     snapshot["cursor_offset"] = line_start
                     break
                 snapshot["cursor_offset"] = handle.tell()
-                try:
-                    record = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                payload = record.get("payload")
+                payload = rollout_record(line).get("payload")
                 if not isinstance(payload, dict):
                     continue
                 event_type = str(payload.get("type") or "")
+                payload_turn_id = str(payload.get("turn_id") or "")
+                if event_type == "task_started":
+                    active_turn = payload_turn_id
+                elif event_type in {"task_complete", "task_failed", "turn_aborted"}:
+                    active_turn = ""
                 if event_type == "image_generation_end":
+                    if not payload_turn_id and active_turn is None:
+                        active_turn = rollout_turn_at_offset(path, line_start)
+                    if (payload_turn_id or active_turn) != turn_id:
+                        continue
                     image = normalized_image_reference(
                         str(payload.get("saved_path") or ""),
                         trusted_local=True,
@@ -2401,7 +2435,6 @@ def advance_rollout_turn(
                     if image is not None and image not in snapshot["images"]:
                         snapshot["images"].append(image)
                     continue
-                payload_turn_id = str(payload.get("turn_id") or "")
                 if payload_turn_id != turn_id:
                     continue
                 if event_type == "task_complete":
@@ -2449,12 +2482,7 @@ def scan_task_subscription_rollout(
                 line = handle.readline()
                 if not line or handle.tell() > complete_size:
                     break
-                try:
-                    record = json.loads(line)
-                except json.JSONDecodeError:
-                    result["cursor_offset"] = handle.tell()
-                    continue
-                payload = record.get("payload")
+                payload = rollout_record(line).get("payload")
                 if not isinstance(payload, dict):
                     result["cursor_offset"] = handle.tell()
                     continue
@@ -2464,6 +2492,8 @@ def scan_task_subscription_rollout(
                     result["active_turn_id"] = turn_id
                     result["images"] = []
                 elif event_type == "image_generation_end" and result["active_turn_id"]:
+                    if turn_id and turn_id != result["active_turn_id"]:
+                        continue
                     image = normalized_image_reference(
                         str(payload.get("saved_path") or ""),
                         trusted_local=True,
@@ -2697,10 +2727,29 @@ def codex_app_server_requests(
         return results
 
 
-def codex_app_server_client() -> AppServerClient:
+def codex_writer_locked(thread_id: str) -> bool | None:
+    """Read Darwin's struct flock without creating, taking or removing a lock."""
+    if sys.platform != "darwin" or not re.fullmatch(r"[0-9a-fA-F-]{36}", thread_id):
+        return None
+    path = HOME / ".codex/thread-writer-locks" / f"{thread_id}.lock"
+    flock = struct.Struct("=qqihh")
+    try:
+        with path.open("rb") as stream:
+            result = fcntl.fcntl(
+                stream, fcntl.F_GETLK, flock.pack(0, 0, 0, fcntl.F_WRLCK, os.SEEK_SET)
+            )
+        return flock.unpack(result)[3] != fcntl.F_UNLCK
+    except OSError:
+        return None
+
+
+def shared_codex_socket_available() -> bool:
+    return (HOME / ".codex/app-server-control/app-server-control.sock").exists()
+
+
+def codex_app_server_client(*, shared_only: bool = False) -> AppServerClient:
     return AppServerClient(
-        codex_cli_executable(),
-        shared_daemon=(HOME / ".codex/app-server-control/app-server-control.sock").exists(),
+        codex_cli_executable(), shared_daemon=shared_only or shared_codex_socket_available(),
     )
 
 
@@ -2729,9 +2778,11 @@ def prepare_shared_codex_connection() -> dict[str, Any]:
     )
     if selected.returncode != 0:
         raise RuntimeError("无法配置 Codex Desktop 的共享连接，请运行诊断。")
-    with codex_app_server_client() as client:
+    if not shared_codex_socket_available():
+        raise RuntimeError("Codex 共享服务尚未就绪。")
+    with codex_app_server_client(shared_only=True) as client:
         client.initialize(timeout=10)
-    return {"available": True, "backend": "shared-app-server"}
+    return {"available": True, "backend": "shared-app-server", "task_write_access": "unverified"}
 
 
 def codex_task_settings(thread_id: str) -> dict[str, Any]:
@@ -3573,9 +3624,99 @@ def restore_pending_task_name(user_id: str, task_id: str) -> bool:
     return True
 
 
+_result_access: ContextVar[dict[str, Any] | None] = ContextVar("result_access", default=None)
+
+
+def result_chat_id(user_id: str, message_id: str, chat_id: str) -> str:
+    with _state_lock:
+        context = load_state().get("card_contexts", {}).get(message_id)
+    if not isinstance(context, dict):
+        return chat_id
+    bound = str(context.get("chat_id") or "")
+    if context.get("user_id") != user_id or (bound and chat_id and bound != chat_id):
+        return ""
+    return bound or chat_id
+
+
+def same_subscription(entry: Any, created_at: float | None) -> bool:
+    return isinstance(entry, dict) and entry.get("created_at") == created_at
+
+
+def result_permission(access: dict[str, Any] | None, *, direct: bool = False) -> bool | None:
+    """None means the catalog is temporarily unavailable. Do not send or discard."""
+    if access is None:
+        return True
+    if not isinstance(access, dict):
+        return False
+    user_id = access.get("user_id")
+    task_id = access.get("task_id")
+    chat_id = access.get("chat_id")
+    project = access.get("project")
+    if not all(isinstance(value, str) and value for value in (user_id, task_id, project)):
+        return False
+    if not authorized_user(user_id):
+        return False
+    if not user_can_access_task(user_id, {"project": project}):
+        return False
+    try:
+        with _state_lock:
+            state = load_state()
+            if not direct and (
+                not isinstance(chat_id, str) or not chat_id or not is_authorized_chat(state, user_id, chat_id)
+            ):
+                return False
+            if access.get("subscription") and not same_subscription(
+                user_task_subscriptions(state, user_id).get(task_id), access.get("subscription_created_at"),
+            ):
+                return False
+        task = task_by_id(task_id, user_id)
+    except (OSError, sqlite3.Error):
+        return None
+    return task is not None and task["id"] == task_id and task["project"] == project
+
+
+@contextmanager
+def _result_scope(access: dict[str, Any] | None):
+    token = _result_access.set(access)
+    try:
+        yield result_permission(access)
+    finally:
+        _result_access.reset(token)
+
+
+def result_delivery_scope(
+    user_id: str, task: dict[str, str], chat_id: str, *, subscription: bool = False,
+):
+    access = {
+        "user_id": user_id, "task_id": task["id"], "project": task["project"],
+        "chat_id": chat_id, "subscription": subscription,
+    }
+    if subscription:
+        with _state_lock:
+            entry = user_task_subscriptions(load_state(), user_id).get(task["id"])
+            if isinstance(entry, dict):
+                access["subscription_created_at"] = entry.get("created_at")
+    return _result_scope(access)
+
+
+def result_send_allowed() -> bool:
+    allowed = result_permission(_result_access.get())
+    if not allowed:
+        set_reply_failure_reason("Task 授权暂时无法核实" if allowed is None else "Task 授权已失效")
+    return bool(allowed)
+
+
+def try_follow_result_task(user_id: str, task: dict[str, str]) -> bool:
+    try:
+        return follow_result_task(user_id, task)
+    except (OSError, sqlite3.Error):
+        return False
+
+
 def reply(message_id: str, text: str, kind: str) -> bool:
     set_reply_failure_reason("")
-    content = text.strip() or "Codex 没有返回文字结果。"
+    content = text if kind.startswith("final-") else text.strip()
+    content = content or "Codex 没有返回文字结果。"
     if len(content) > MAX_REPLY_CHARS:
         content = content[:MAX_REPLY_CHARS].rstrip() + "…"
     reply_key = idempotency_key(message_id, kind)
@@ -3596,6 +3737,8 @@ def reply(message_id: str, text: str, kind: str) -> bool:
     ]
     attempts = len(REPLY_RETRY_DELAYS) + 1
     for attempt in range(1, attempts + 1):
+        if not result_send_allowed():
+            return False
         try:
             result = subprocess.run(
                 command,
@@ -3650,6 +3793,7 @@ def queue_pending_reply(
         timestamp = time.time() if now is None else now
         entry = {
             "message_id": message_id,
+            "result_access": _result_access.get(),
             "text": text,
             "kind": kind,
             "reason": reason or "飞书 API 调用失败",
@@ -3677,7 +3821,10 @@ def queue_pending_card_patch(
     card: dict[str, Any],
     reason: str,
     now: float | None = None,
+    *,
+    result_kind: str = "",
 ) -> None:
+    operation = "result_card" if result_kind else "card_patch"
     with _state_lock:
         state = load_state()
         pending = state.setdefault("pending_replies", [])
@@ -3689,14 +3836,15 @@ def queue_pending_card_patch(
                 item
                 for item in pending
                 if isinstance(item, dict)
-                and item.get("operation") == "card_patch"
+                and item.get("operation") == operation
                 and item.get("message_id") == message_id
             ),
             None,
         )
         entry = {
-            "operation": "card_patch",
+            "operation": operation,
             "message_id": message_id,
+            "result_access": _result_access.get(),
             "card": card,
             "reason": reason or "飞书 API 调用失败",
             "attempts": int(existing.get("attempts") or 0) if existing else 0,
@@ -3707,11 +3855,17 @@ def queue_pending_card_patch(
                 else timestamp + pending_card_patch_delay(0)
             ),
         }
+        if result_kind:
+            entry["kind"] = result_kind
         pending = [item for item in pending if item is not existing]
         pending.append(entry)
         state["pending_replies"] = trim_pending_replies(pending)
         save_state(state)
     log(f"card patch queued reason={entry['reason']}")
+
+
+def queue_pending_result_card(source_message_id: str, card: dict[str, Any], kind: str) -> None:
+    queue_pending_card_patch(source_message_id, card, "等待发送结果卡片", result_kind=kind)
 
 
 def queue_pending_menu_card(
@@ -3722,6 +3876,7 @@ def queue_pending_menu_card(
     now: float | None = None,
     *,
     context_type_override: str = "",
+    result_access: dict[str, Any] | None = None,
 ) -> None:
     with _state_lock:
         state = load_state()
@@ -3735,6 +3890,7 @@ def queue_pending_menu_card(
             "card": card,
             "kind": kind,
             "context_type_override": context_type_override,
+            "result_access": result_access,
             "reason": reason or "飞书 API 调用失败",
             "attempts": 0,
             "created_at": timestamp,
@@ -3844,7 +4000,7 @@ def remove_pending_resource_file(item: dict[str, Any]) -> None:
 
 
 def trim_pending_replies(pending: list[Any]) -> list[Any]:
-    transient_operations = {"card_patch", "menu_card", "queue_card"}
+    transient_operations = {"card_patch", "menu_card", "queue_card", "result_card"}
     transient_indexes = [
         index
         for index, item in enumerate(pending)
@@ -3915,6 +4071,7 @@ def queue_pending_image(
         new_entry = {
             "operation": "image_reply",
             "message_id": message_id,
+            "result_access": _result_access.get(),
             "image": stored_image,
             "remote": remote,
             "index": index,
@@ -4015,6 +4172,7 @@ def queue_pending_local_file(
         new_entry = {
             "operation": operation,
             "message_id": message_id,
+            "result_access": _result_access.get(),
             "file": str(target),
             "index": index,
             "reason": reason or "飞书 API 调用失败",
@@ -4087,6 +4245,8 @@ def queue_pending_file(
 
 
 def reply_or_queue(message_id: str, text: str, kind: str) -> bool:
+    if kind == "final" and len(text.strip()) > MAX_REPLY_CHARS:
+        return reply_complete_result(message_id, text, kind)
     delivered = reply(message_id, text, kind)
     if not delivered and kind == "final":
         queue_pending_reply(
@@ -4112,17 +4272,19 @@ def reply_complete_result(
     text: str,
     kind_prefix: str,
 ) -> bool:
+    delivered = True
     for index, chunk in enumerate(complete_reply_chunks(text), start=1):
         kind = f"{kind_prefix}-{index}"
-        if reply(message_id, chunk, kind):
+        if delivered and reply(message_id, chunk, kind):
             continue
+        delivered = False
         queue_pending_reply(
             message_id,
             chunk,
             kind,
             current_reply_failure_reason() or "飞书 API 调用失败",
         )
-    return True
+    return delivered
 
 
 def pending_retry_identity(item: dict[str, Any]) -> tuple[str, ...]:
@@ -4142,6 +4304,29 @@ def pending_retry_identity(item: dict[str, Any]) -> tuple[str, ...]:
     )
 
 
+def bind_legacy_result(state: dict[str, Any], item: dict[str, Any]) -> bool:
+    # Only an exact message binding can identify a result. Never infer from the current Task.
+    message_id = item.get("message_id")
+    matches = [
+        run for run in recoverable_runs(state).values()
+        if isinstance(run, dict) and message_id and message_id in (
+            run.get("source_message_id"), run.get("progress_message_id"),
+        )
+    ]
+    if len(matches) != 1:
+        return False
+    run = matches[0]
+    task = run.get("task")
+    if not (isinstance(task, dict) and task.get("id") and task.get("project")
+            and run.get("user_id") and run.get("chat_id")):
+        return False
+    item["result_access"] = {
+        "user_id": run["user_id"], "task_id": task["id"], "project": task["project"],
+        "chat_id": run["chat_id"],
+    }
+    return True
+
+
 def retry_pending_replies(now: float | None = None) -> bool:
     global _last_reply_failure_reason
 
@@ -4152,7 +4337,25 @@ def retry_pending_replies(now: float | None = None) -> bool:
         pending = state.get("pending_replies")
         if isinstance(pending, list):
             for index, item in enumerate(pending):
-                if not isinstance(item, dict) or item.get("operation") != "menu_card":
+                if not isinstance(item, dict):
+                    continue
+                operation = item.get("operation", "text_reply")
+                if (
+                    not isinstance(item.get("result_access"), dict)
+                    and (
+                        operation in {"image_reply", "audio_reply", "file_reply", "result_card"}
+                        or (operation == "text_reply" and item.get("kind") != "workflow-choice")
+                        or (operation == "card_patch" and "result_access" not in item)
+                        or (operation == "menu_card" and item.get("context_type_override") == "current_status")
+                    )
+                ):
+                    if not bind_legacy_result(state, item):
+                        state.setdefault("unverified_result_replies", []).append(pending.pop(index))
+                        save_state(state)
+                        log("pending result held without verified recipient")
+                        return True
+                    save_state(state)
+                if operation != "menu_card":
                     continue
                 try:
                     next_attempt_at = float(item.get("next_attempt_at") or 0)
@@ -4175,7 +4378,12 @@ def retry_pending_replies(now: float | None = None) -> bool:
         user_id = str(menu_card_item["user_id"])
         kind = str(menu_card_item["kind"])
         card = menu_card_item["card"]
-        delivered, chat_id, message_id = send_card(user_id, card, kind)
+        access = menu_card_item.get("result_access")
+        allowed = result_permission(access, direct=True)
+        if allowed and (not access or access["user_id"] == user_id):
+            delivered, chat_id, message_id = send_card(user_id, card, kind)
+        else:
+            delivered = False
         with _state_lock:
             state = load_state()
             pending = state.get("pending_replies")
@@ -4193,6 +4401,11 @@ def retry_pending_replies(now: float | None = None) -> bool:
             )
             if current is None:
                 return True
+            if allowed is False:
+                if current == menu_card_item:
+                    pending.remove(current)
+                    save_state(state)
+                return True
             if delivered:
                 pending.remove(current)
                 state["pending_replies"] = pending
@@ -4200,7 +4413,9 @@ def retry_pending_replies(now: float | None = None) -> bool:
                     authorize_chat(state, user_id, chat_id)
                 if message_id:
                     context_type = str(menu_card_item.get("context_type_override") or "")
-                    remember_card_context(state, user_id, message_id, card, context_type)
+                    remember_card_context(
+                        state, user_id, message_id, card, context_type, chat_id=chat_id or "",
+                    )
                     if context_type == "current_status":
                         state.setdefault("current_status_cards", {})[user_id] = {
                             "message_id": message_id,
@@ -4261,7 +4476,8 @@ def retry_pending_replies(now: float | None = None) -> bool:
     if card_patch_item is not None:
         message_id = str(card_patch_item["message_id"])
         card = card_patch_item["card"]
-        delivered = patch_card(message_id, card, persist=False)
+        with _result_scope(card_patch_item.get("result_access")) as allowed:
+            delivered = allowed and patch_card(message_id, card, persist=False)
         with _state_lock:
             state = load_state()
             pending = state.get("pending_replies")
@@ -4279,6 +4495,11 @@ def retry_pending_replies(now: float | None = None) -> bool:
             )
             if current is None:
                 return True
+            if allowed is False:
+                if current == card_patch_item:
+                    pending.remove(current)
+                    save_state(state)
+                return True
             if delivered and current.get("card") == card:
                 pending.remove(current)
                 state["pending_replies"] = pending
@@ -4294,7 +4515,8 @@ def retry_pending_replies(now: float | None = None) -> bool:
                 attempts = int(current.get("attempts") or 0) + 1
             except (TypeError, ValueError):
                 attempts = 1
-            current["attempts"] = attempts
+            if allowed is not None:
+                current["attempts"] = attempts
             current["next_attempt_at"] = timestamp + pending_card_patch_delay(attempts)
             state["pending_replies"] = pending
             save_state(state)
@@ -4309,9 +4531,15 @@ def retry_pending_replies(now: float | None = None) -> bool:
         pending = state.get("pending_replies")
         if not isinstance(pending, list):
             return False
+        waiting_chunks: set[str] = set()
         for index, item in enumerate(pending):
             if not isinstance(item, dict):
                 continue
+            if str(item.get("kind") or "").startswith("final-"):
+                target = str(item.get("message_id") or "")
+                if target in waiting_chunks:
+                    continue
+                waiting_chunks.add(target)
             try:
                 next_attempt_at = float(item.get("next_attempt_at") or 0)
             except (TypeError, ValueError):
@@ -4323,6 +4551,22 @@ def retry_pending_replies(now: float | None = None) -> bool:
                 continue
             message_id = str(item.get("message_id") or "")
             prepared = dict(item)
+            if operation == "result_card":
+                try:
+                    attempts = int(item.get("attempts") or 0)
+                except (TypeError, ValueError):
+                    attempts = 0
+                if (
+                    not message_id or not isinstance(item.get("card"), dict) or not item.get("kind")
+                    or attempts >= MAX_PENDING_CARD_PATCH_ATTEMPTS
+                ):
+                    pending.pop(index)
+                    save_state(state)
+                    return True
+                # A missing progress card must not delay the actual result.
+                if retry_item is None:
+                    retry_item = prepared
+                continue
             if operation == "queue_card":
                 queue_id = str(item.get("queue_id") or "")
                 queued_entry = next(
@@ -4383,6 +4627,14 @@ def retry_pending_replies(now: float | None = None) -> bool:
                     state["pending_replies"] = pending
                     save_state(state)
                     return True
+                if kind == "final" and len(text.strip()) > MAX_REPLY_CHARS:
+                    chunks = [
+                        dict(item, text=chunk, kind=f"final-{number}")
+                        for number, chunk in enumerate(complete_reply_chunks(text), 1)
+                    ]
+                    pending[index:index + 1] = chunks
+                    save_state(state)
+                    prepared = chunks[0]
             else:
                 pending.pop(index)
                 state["pending_replies"] = pending
@@ -4396,40 +4648,45 @@ def retry_pending_replies(now: float | None = None) -> bool:
     operation = str(retry_item.get("operation") or "text_reply")
     message_id = str(retry_item.get("message_id") or "")
     progress_message_id: str | None = None
-    try:
-        if operation == "queue_card":
-            delivered, progress_message_id = reply_card_message(
-                message_id,
-                retry_item["prepared_card"],
-                f"queue-{retry_item.get('queue_id') or ''}",
-            )
-            delivered = bool(delivered and progress_message_id)
-        elif operation == "image_reply":
-            delivered = reply_image(
-                message_id,
-                str(retry_item.get("image") or ""),
-                int(retry_item.get("index") or 0),
-            )
-        elif operation == "audio_reply":
-            delivered = reply_result_audio(
-                message_id,
-                str(retry_item.get("file") or ""),
-                int(retry_item.get("index") or 0),
-            )
-        elif operation == "file_reply":
-            delivered = reply_file(
-                message_id,
-                str(retry_item.get("file") or ""),
-                int(retry_item.get("index") or 0),
-            )
-        else:
-            delivered = reply(
-                message_id,
-                str(retry_item.get("text") or ""),
-                str(retry_item.get("kind") or "final"),
-            )
-    except (OSError, subprocess.TimeoutExpired):
-        delivered = False
+    with _result_scope(retry_item.get("result_access")) as allowed:
+        try:
+            if not allowed:
+                delivered = False
+            elif operation == "result_card":
+                delivered, _ = reply_card_message(message_id, retry_item["card"], retry_item["kind"])
+            elif operation == "queue_card":
+                delivered, progress_message_id = reply_card_message(
+                    message_id,
+                    retry_item["prepared_card"],
+                    f"queue-{retry_item.get('queue_id') or ''}",
+                )
+                delivered = bool(delivered and progress_message_id)
+            elif operation == "image_reply":
+                delivered = reply_image(
+                    message_id,
+                    str(retry_item.get("image") or ""),
+                    int(retry_item.get("index") or 0),
+                )
+            elif operation == "audio_reply":
+                delivered = reply_result_audio(
+                    message_id,
+                    str(retry_item.get("file") or ""),
+                    int(retry_item.get("index") or 0),
+                )
+            elif operation == "file_reply":
+                delivered = reply_file(
+                    message_id,
+                    str(retry_item.get("file") or ""),
+                    int(retry_item.get("index") or 0),
+                )
+            else:
+                delivered = reply(
+                    message_id,
+                    str(retry_item.get("text") or ""),
+                    str(retry_item.get("kind") or "final"),
+                )
+        except (OSError, subprocess.TimeoutExpired):
+            delivered = False
 
     retry_identity = pending_retry_identity(retry_item)
     reason = str(retry_item.get("reason") or "飞书 API 调用失败")
@@ -4448,9 +4705,9 @@ def retry_pending_replies(now: float | None = None) -> bool:
             ),
             None,
         )
-        if current is None:
+        if current is None or current.get("result_access") != retry_item.get("result_access"):
             return True
-        if delivered:
+        if allowed is False or delivered:
             if operation == "queue_card":
                 queue_id = str(retry_item.get("queue_id") or "")
                 queued_entry = next(
@@ -4475,7 +4732,8 @@ def retry_pending_replies(now: float | None = None) -> bool:
                 attempts = int(current.get("attempts") or 0) + 1
             except (TypeError, ValueError):
                 attempts = 1
-            current["attempts"] = attempts
+            if allowed is not None:
+                current["attempts"] = attempts
             if operation in {
                 "text_reply",
                 "audio_reply",
@@ -4483,17 +4741,24 @@ def retry_pending_replies(now: float | None = None) -> bool:
                 "file_reply",
             }:
                 current["reason"] = _last_reply_failure_reason or current.get("reason")
-            current["next_attempt_at"] = timestamp + pending_reply_delay(attempts)
+            delay = pending_card_patch_delay if operation == "result_card" else pending_reply_delay
+            current["next_attempt_at"] = timestamp + delay(attempts)
             state["pending_replies"] = pending
             save_state(state)
+    if allowed is False:
+        log("pending result discarded after revocation")
+        return True
     if delivered:
         log(f"pending {operation} delivered previous_reason={reason}")
         if operation == "text_reply" and kind == "final":
-            reply(
-                message_id,
-                f"上一条结果曾因{reason}未能及时送达，连接恢复后已自动补发。",
-                f"{kind}-recovered",
-            )
+            with _result_scope(retry_item.get("result_access")) as allowed:
+                if not allowed:
+                    return True
+                reply(
+                    message_id,
+                    f"上一条结果曾因{reason}未能及时送达，连接恢复后已自动补发。",
+                    f"{kind}-recovered",
+                )
     else:
         log(
             f"pending reply retry failed kind={kind} "
@@ -5134,6 +5399,8 @@ def reply_image(message_id: str, image: str, index: int) -> bool:
         idempotency_key(message_id, f"image-{index}"),
     ]
     for attempt in range(1, 3):
+        if not result_send_allowed():
+            return False
         try:
             result = subprocess.run(
                 command,
@@ -5184,6 +5451,8 @@ def reply_audio(message_id: str, audio_path: str, index: int) -> bool:
         idempotency_key(message_id, f"audio-{index}"),
     ]
     for attempt in range(1, 3):
+        if not result_send_allowed():
+            return False
         try:
             result = subprocess.run(
                 command,
@@ -5237,6 +5506,8 @@ def reply_file(
         idempotency_key(message_id, f"{kind_prefix}-{index}"),
     ]
     for attempt in range(1, 3):
+        if not result_send_allowed():
+            return False
         try:
             result = subprocess.run(
                 command,
@@ -5366,6 +5637,8 @@ def reply_card_message(
     card: dict[str, Any],
     kind: str,
 ) -> tuple[bool, str | None]:
+    if not result_send_allowed():
+        return False, None
     command = [
         LARK_CLI,
         "--profile",
@@ -5432,6 +5705,9 @@ def patch_card(
     attempts = len(CARD_PATCH_RETRY_DELAYS) + 1
     failure_reason = "飞书 API 调用失败"
     for attempt in range(1, attempts + 1):
+        if not result_send_allowed():
+            failure_reason = current_reply_failure_reason()
+            break
         started = time.monotonic()
         try:
             result = subprocess.run(
@@ -5500,6 +5776,8 @@ def send_card(
     card: dict[str, Any],
     kind: str,
 ) -> tuple[bool, str | None, str | None]:
+    if not result_send_allowed():
+        return False, None, None
     command = [
         LARK_CLI,
         "--profile",
@@ -7299,6 +7577,9 @@ def build_run_card(run: dict[str, Any]) -> dict[str, Any]:
         "running": ("blue", "运行中", "blue"),
         "approval": ("yellow", "等待授权", "yellow"),
         "recovering": ("blue", "恢复中", "blue"),
+        "desktop_queued": ("blue", "等待执行", "blue"),
+        "desktop_checking": ("yellow", "确认中", "yellow"),
+        "desktop_running": ("blue", "运行中", "blue"),
         "desktop_retrying": ("blue", "正在重试", "blue"),
         "desktop_unavailable": ("yellow", "等待选择", "yellow"),
         "completed": ("green", "已完成", "green"),
@@ -7482,10 +7763,12 @@ def build_queued_card(
             active = int(entry.get("active_run_count") or MAX_CONCURRENT_RUNS)
             maximum = int(entry.get("max_concurrent_runs") or MAX_CONCURRENT_RUNS)
             status = f"全局并发已满（{active}/{maximum}），有空闲位置后自动执行"
+        elif reason == "retry_unsubmitted":
+            status = "暂时无法读取或连接 Task，消息尚未提交，15 秒后自动重试"
         elif reason == "desktop_task_busy":
             status = "Codex Desktop 中的这个 Task 仍在运行，15 秒后自动重试"
-        elif reason == "desktop_connection_migration":
-            status = "请重开一次 Codex Desktop 以完成共享连接切换；消息已保留，连接恢复后自动继续"
+        elif reason in {"writer_conflict", "desktop_connection_migration"}:
+            status = "另一个 Codex 连接占用了此 Task 的写入权限。消息已保留，释放后自动继续，无需重发。"
         elif reason == "unconfirmed_previous":
             status = "上一条消息的最终状态尚未确认，本条已保留，确认后自动继续"
         else:
@@ -9620,6 +9903,8 @@ def remember_card_context(
     message_id: str,
     card: dict[str, Any],
     context_type_override: str = "",
+    *,
+    chat_id: str = "",
 ) -> None:
     context_type = context_type_override or card_context_type(card)
     if not message_id.startswith("om_") or not context_type:
@@ -9633,9 +9918,12 @@ def remember_card_context(
         if isinstance(previous, dict)
         else 1
     )
+    if not chat_id and isinstance(previous, dict) and previous.get("user_id") == user_id:
+        chat_id = str(previous.get("chat_id") or "")
     contexts.pop(message_id, None)
     contexts[message_id] = {
         "user_id": user_id,
+        "chat_id": chat_id,
         "type": context_type,
         "revision": revision,
         "task_id": (
@@ -9696,6 +9984,8 @@ def send_menu_card(
     kind: str,
     context_type_override: str = "",
 ) -> bool:
+    if kind.startswith("desktop-sync-confirm-"):
+        context_type_override = "desktop_sync"
     success, chat_id, message_id = send_card(
         user_id,
         card,
@@ -9721,6 +10011,7 @@ def send_menu_card(
                 message_id,
                 card,
                 context_type_override,
+                chat_id=chat_id or "",
             )
     return True
 
@@ -9739,6 +10030,33 @@ def recoverable_runs(state: dict[str, Any]) -> dict[str, dict[str, Any]]:
         runs = {}
         state["recoverable_runs"] = runs
     return runs
+
+
+def desktop_queue_turn(state: dict[str, Any], user_id: str, task_id: str) -> str:
+    return next((
+        key for key, entry in recoverable_runs(state).items()
+        if isinstance(entry, dict) and entry.get("backend") == "desktop-queue"
+        and entry.get("user_id") == user_id and entry.get("task", {}).get("id") == task_id
+    ), "")
+
+
+def matching_recovery(
+    state: dict[str, Any], user_id: str, task_id: str, turn_id: str,
+) -> dict[str, Any] | None:
+    entry = recoverable_runs(state).get(turn_id)
+    if (isinstance(entry, dict) and entry.get("user_id") == user_id
+            and entry.get("task", {}).get("id") == task_id):
+        return entry
+    return None
+
+
+def desktop_owner_pending(state: dict[str, Any], user_id: str, task_id: str, turn_id: str) -> bool:
+    return any(
+        key.startswith("pending:") and isinstance(entry, dict)
+        and entry.get("user_id") == user_id and entry.get("task", {}).get("id") == task_id
+        and turn_id != entry.get("previous_turn_id")
+        for key, entry in recoverable_runs(state).items()
+    )
 
 
 def task_subscriptions(state: dict[str, Any]) -> dict[str, dict[str, dict[str, Any]]]:
@@ -10174,6 +10492,14 @@ def deliver_task_subscription_result(
     task: dict[str, str],
     snapshot: dict[str, Any],
 ) -> bool:
+    if "subscription_created_at" in snapshot:
+        created_at = snapshot["subscription_created_at"]
+    else:
+        with _state_lock:
+            entry = user_task_subscriptions(load_state(), user_id).get(task["id"])
+            if not isinstance(entry, dict):
+                return False
+            created_at = entry.get("created_at")
     result = str(snapshot.get("message") or "").strip()
     allowed_roots = result_roots_for_task(task)
     clean_result, audio_files = prepare_result_audio(result, allowed_roots)
@@ -10191,40 +10517,50 @@ def deliver_task_subscription_result(
         "task-subscription-result-"
         f"{user_id}-{task['id']}-{str(snapshot.get('turn_id') or '')}"
     )
+    access = {
+        "user_id": user_id, "task_id": task["id"], "project": task["project"],
+        "subscription": True, "subscription_created_at": created_at,
+    }
+    if not result_permission(access, direct=True):
+        return False
     delivered, chat_id, message_id = send_card(user_id, card, kind)
-    if not delivered or not message_id:
+    if not delivered or not message_id or not chat_id:
         return False
     with _state_lock:
         state = load_state()
-        if chat_id:
-            authorize_chat(state, user_id, chat_id)
-    record_task_exchange(
-        user_id,
-        str(task["id"]),
-        answer=clean_result,
-        completed_at=time.time(),
-    )
-    with result_delivery_lock(user_id):
-        followed = follow_result_task(user_id, task)
-        reply_complete_result(
-            message_id,
-            task_status_prefix(
-                task,
-                "订阅结果已完成"
-                if str(snapshot.get("status") or "") == "completed"
-                else "订阅结果未完成",
-            )
-            + clean_result,
-            f"final-task-subscription-{str(snapshot.get('turn_id') or 'unknown')}",
-        )
-    if followed:
-        schedule_user_task_identity_refresh(
+        if not same_subscription(user_task_subscriptions(state, user_id).get(task["id"]), created_at):
+            return False
+        authorize_chat(state, user_id, chat_id)
+    with _result_scope(dict(access, chat_id=chat_id)) as allowed:
+        if allowed is False:
+            return False
+        record_task_exchange(
             user_id,
-            "当前 Task 已跟随订阅结果",
-            task,
+            str(task["id"]),
+            answer=clean_result,
+            completed_at=time.time(),
         )
-    deliver_result_resources(message_id, images, audio_files, files)
-    update_current_status_card(user_id, task=task)
+        with result_delivery_lock(user_id):
+            followed = try_follow_result_task(user_id, task)
+            reply_complete_result(
+                message_id,
+                task_status_prefix(
+                    task,
+                    "订阅结果已完成"
+                    if str(snapshot.get("status") or "") == "completed"
+                    else "订阅结果未完成",
+                )
+                + clean_result,
+                f"final-task-subscription-{str(snapshot.get('turn_id') or 'unknown')}",
+            )
+        if followed:
+            schedule_user_task_identity_refresh(
+                user_id,
+                "当前 Task 已跟随订阅结果",
+                task,
+            )
+        deliver_result_resources(message_id, images, audio_files, files)
+        update_current_status_card(user_id, task=task)
     log(
         "task subscription result delivered "
         f"status={snapshot.get('status')} images={len(images)} "
@@ -10240,11 +10576,17 @@ def update_task_subscription_checkpoint(
     active_turn_id: str,
     images: list[str],
     history_backend: str = "rollout",
+    *,
+    expected_subscription: dict[str, Any] | None = None,
 ) -> None:
     with _state_lock:
         state = load_state()
         entry = user_task_subscriptions(state, user_id).get(task_id)
         if not isinstance(entry, dict):
+            return
+        if expected_subscription is not None and not same_subscription(
+            entry, expected_subscription.get("created_at"),
+        ):
             return
         next_cursor = max(0, int(cursor_offset))
         next_images = list(images)
@@ -10310,7 +10652,8 @@ def poll_task_subscriptions() -> bool:
             with _state_lock:
                 state = load_state()
                 subscriptions = user_task_subscriptions(state, user_id)
-                if subscriptions.pop(task_id, None) is not None:
+                if same_subscription(subscriptions.get(task_id), entry.get("created_at")):
+                    subscriptions.pop(task_id)
                     bump_task_subscription_revision(state, user_id)
                     save_state(state)
             did_work = True
@@ -10348,11 +10691,17 @@ def poll_task_subscriptions() -> bool:
         for delivery in scan.get("deliveries", []):
             turn_id = str(delivery.get("turn_id") or "")
             with _state_lock:
-                owner = str(load_state().get("bridge_turn_owners", {}).get(turn_id) or "")
+                state = load_state()
+                owner = str(state.get("bridge_turn_owners", {}).get(turn_id) or "")
+                if not owner and desktop_owner_pending(state, user_id, task_id, turn_id):
+                    # A fast result can precede the writer's turn notification.
+                    # Keep this sender's checkpoint until the client ID is resolved.
+                    delivery_failed = True
+                    break
             if owner != user_id and not deliver_task_subscription_result(
                 user_id,
                 task,
-                delivery,
+                dict(delivery, subscription_created_at=entry.get("created_at")),
             ):
                 delivery_failed = True
                 break
@@ -10363,6 +10712,7 @@ def poll_task_subscriptions() -> bool:
                 str(delivery.get("active_turn_id") or ""),
                 [str(item) for item in delivery.get("remaining_images", [])],
                 str(scan.get("history_backend") or "rollout"),
+                expected_subscription=entry,
             )
             checkpoint = (
                 int(delivery.get("cursor_offset") or 0),
@@ -10387,6 +10737,7 @@ def poll_task_subscriptions() -> bool:
                 final_checkpoint[1],
                 list(final_checkpoint[2]),
                 str(scan.get("history_backend") or "rollout"),
+                expected_subscription=entry,
             )
     if not database_failed:
         with _task_db_failure_lock:
@@ -10425,54 +10776,62 @@ def deliver_desktop_sync_result(
     *,
     result_label: str = "桌面结果已同步",
     reply_message_id: str = "",
+    chat_id: str = "",
+    result_card: dict[str, Any] | None = None,
 ) -> None:
     status = str(snapshot.get("status") or "missing")
     reply_target = reply_message_id or message_id
-    patch_card(message_id, build_desktop_sync_card(task, status))
-    if status == "completed":
-        result = str(snapshot.get("message") or "").strip()
-        result = result or "Codex 已完成，但没有返回文字结果。"
-        allowed_roots = result_roots_for_task(task)
-        clean_result, audio_files = prepare_result_audio(result, allowed_roots)
-        clean_result, images = prepare_result_images(
-            clean_result,
-            [str(item) for item in snapshot.get("images", [])],
-            allowed_roots,
-        )
-        clean_result, files = prepare_result_files(clean_result, allowed_roots)
-        record_task_exchange(
-            user_id,
-            str(task["id"]),
-            answer=clean_result,
-            completed_at=time.time(),
-        )
-        with result_delivery_lock(user_id):
-            followed = follow_result_task(user_id, task)
-            delivered = reply_or_queue(
+    chat_id = result_chat_id(user_id, reply_target, chat_id)
+    with result_delivery_scope(user_id, task, chat_id) as allowed:
+        if allowed is False or not reply_target:
+            return
+        if message_id:
+            patch_card(message_id, result_card or build_desktop_sync_card(task, status))
+        if status == "completed":
+            result = str(snapshot.get("message") or "").strip()
+            result = result or "Codex 已完成，但没有返回文字结果。"
+            allowed_roots = result_roots_for_task(task)
+            clean_result, audio_files = prepare_result_audio(result, allowed_roots)
+            clean_result, images = prepare_result_images(
+                clean_result,
+                [str(item) for item in snapshot.get("images", [])],
+                allowed_roots,
+            )
+            clean_result, files = prepare_result_files(clean_result, allowed_roots)
+            record_task_exchange(
+                user_id,
+                str(task["id"]),
+                answer=clean_result,
+                completed_at=time.time(),
+            )
+            with result_delivery_lock(user_id):
+                followed = try_follow_result_task(user_id, task)
+                delivered = reply_or_queue(
+                    reply_target,
+                    task_status_prefix(task, result_label) + clean_result,
+                    "final",
+                )
+            if followed:
+                schedule_user_task_identity_refresh(
+                    user_id,
+                    "当前 Task 已跟随桌面结果",
+                    task,
+                )
+            deliver_result_resources(reply_target, images, audio_files, files)
+            log(
+                "desktop sync result delivered "
+                f"text={delivered} images={len(images)} "
+                f"audio={len(audio_files)} files={len(files)}"
+            )
+        else:
+            reply_or_queue(
                 reply_target,
-                task_status_prefix(task, result_label) + clean_result,
+                task_status_prefix(task, "桌面运行未完成")
+                + str(snapshot.get("message") or "没有读取到可同步的完成结果。"),
                 "final",
             )
-        if followed:
-            schedule_user_task_identity_refresh(
-                user_id,
-                "当前 Task 已跟随桌面结果",
-                task,
-            )
-        deliver_result_resources(reply_target, images, audio_files, files)
-        log(
-            "desktop sync result delivered "
-            f"text={delivered} images={len(images)} "
-            f"audio={len(audio_files)} files={len(files)}"
-        )
-    else:
-        reply_or_queue(
-            reply_target,
-            task_status_prefix(task, "桌面运行未完成")
-            + str(snapshot.get("message") or "没有读取到可同步的完成结果。"),
-            "final",
-        )
-    update_current_status_card(user_id, task=task)
+        if result_card is None:
+            update_current_status_card(user_id, task=task)
 
 
 def start_desktop_sync(user_id: str, state: dict[str, Any], event_id: str) -> None:
@@ -10514,43 +10873,70 @@ def confirm_desktop_sync(
     message_id: str,
     chat_id: str,
 ) -> None:
-    snapshot = latest_task_turn(str(task["id"]))
+    task_id = str(task["id"])
+    chat_id = result_chat_id(user_id, message_id, chat_id)
+    with _state_lock:
+        initial_state = load_state()
+        if not message_id or not chat_id or not is_authorized_chat(initial_state, user_id, chat_id):
+            return
+    snapshot = latest_task_turn(task_id)
+    turn_id = str(snapshot.get("turn_id") or "")
+    awaiting_owner = snapshot.get("status") == "completed" and (
+        desktop_owner_pending(initial_state, user_id, task_id, turn_id)
+        or matching_recovery(initial_state, user_id, task_id, turn_id) is not None
+    )
+    if snapshot.get("status") == "completed" and not awaiting_owner:
+        deliver_desktop_sync_result(user_id, task, message_id, snapshot, chat_id=chat_id)
+        return
     card = build_desktop_sync_card(
         task,
-        str(snapshot.get("status") or "none"),
+        "running" if awaiting_owner else str(snapshot.get("status") or "none"),
     )
-    if not message_id or not patch_card(message_id, card):
-        log("card handled action=confirm_desktop_sync result=patch-failed")
-        return
-    if chat_id:
-        with _state_lock:
-            state = load_state()
-            authorize_chat(state, user_id, chat_id)
-    if snapshot.get("status") == "running":
-        active = active_run_for_task(str(task["id"]))
+    with result_delivery_scope(user_id, task, chat_id) as allowed:
+        if not allowed or not patch_card(message_id, card):
+            log("card handled action=confirm_desktop_sync result=patch-failed")
+            return
+    if snapshot.get("status") == "running" or awaiting_owner:
+        active = active_run_for_task(task_id)
         if active is not None and str(active.get("user_id") or "") == user_id:
             log("card handled action=confirm_desktop_sync result=already-tracked")
             return
-        with _state_lock:
+        # The owner can finish during the network patch. Only register the
+        # handoff after checking the same turn again against completed delivery.
+        with _codex_reconcile_lock, _state_lock:
             state = load_state()
-            desktop_result_subscriptions(state)[user_id] = {
-                "task_id": str(task["id"]),
-                "turn_id": str(snapshot.get("turn_id") or ""),
-                "message_id": message_id,
-                "chat_id": chat_id or "",
-                "cursor_offset": int(snapshot.get("cursor_offset") or 0),
-                "images": list(snapshot.get("images") or []),
-                "created_at": time.time(),
-                "next_check_at": 0,
-            }
-            save_state(state)
-        log("card handled action=confirm_desktop_sync result=subscribed")
-        return
-    if snapshot.get("status") == "completed":
-        deliver_desktop_sync_result(user_id, task, message_id, snapshot)
-        log("card handled action=confirm_desktop_sync result=completed")
+            tracked = matching_recovery(state, user_id, task_id, turn_id)
+            if tracked is not None:
+                tracked.update(sync_message_id=message_id, sync_chat_id=chat_id)
+                save_state(state)
+                return
+            if state.get("bridge_turn_owners", {}).get(turn_id) != user_id:
+                subscription = {
+                    "task_id": task_id, "turn_id": turn_id, "message_id": message_id,
+                    "chat_id": chat_id, "project": task["project"],
+                    "cursor_offset": int(snapshot.get("cursor_offset") or 0),
+                    "images": list(snapshot.get("images") or []),
+                    "created_at": time.time(), "next_check_at": 0,
+                }
+                if awaiting_owner:
+                    subscription["terminal"] = snapshot
+                desktop_result_subscriptions(state)[user_id] = subscription
+                save_state(state)
+                return
+        if snapshot.get("status") == "running":
+            snapshot = advance_task_turn(task_id, turn_id, int(snapshot.get("cursor_offset") or 0))
+        with result_delivery_scope(user_id, task, chat_id) as allowed:
+            if allowed:
+                patch_card(message_id, build_desktop_sync_card(task, str(snapshot.get("status") or "none")))
         return
     log("card handled action=confirm_desktop_sync result=no-result")
+
+
+def recovery_due_at(entry: dict[str, Any]) -> float:
+    try:
+        return float(entry.get("next_check_at") or 0)
+    except (ValueError, TypeError):
+        return 0
 
 
 def retry_desktop_result_subscriptions(
@@ -10573,7 +10959,7 @@ def _retry_desktop_result_subscriptions(
                 for user_id, value in subscriptions.items()
                 if isinstance(value, dict)
                 and (only_user_id is None or user_id == only_user_id)
-                and (force or float(value.get("next_check_at") or 0) <= timestamp)
+                and (force or recovery_due_at(value) <= timestamp)
             ),
             None,
         )
@@ -10584,6 +10970,8 @@ def _retry_desktop_result_subscriptions(
     turn_id = str(subscription.get("turn_id") or "")
     message_id = str(subscription.get("message_id") or "")
     task = task_by_id(task_id, user_id) if authorized_user(user_id) else None
+    if task and subscription.get("project", task["project"]) != task["project"]:
+        task = None
     if (
         task is None
         or not turn_id
@@ -10594,6 +10982,8 @@ def _retry_desktop_result_subscriptions(
             "status": "missing",
             "message": "本次桌面接续已失效，请重新点击“接续当前 Task”。",
         }
+    elif isinstance(subscription.get("terminal"), dict):
+        snapshot = subscription["terminal"]
     else:
         snapshot = advance_task_turn(
             task_id,
@@ -10612,7 +11002,20 @@ def _retry_desktop_result_subscriptions(
                 save_state(state)
         return True
     if task is not None:
-        deliver_desktop_sync_result(user_id, task, message_id, snapshot)
+        with _state_lock:
+            state = load_state()
+            current = desktop_result_subscriptions(state).get(user_id)
+            if not current or current.get("turn_id") != turn_id:
+                return False
+            if desktop_owner_pending(state, user_id, task_id, turn_id):
+                current["next_check_at"] = timestamp + 3
+                if snapshot.get("status") in {"completed", "failed"}:
+                    current["terminal"] = snapshot
+                save_state(state)
+                return True
+        deliver_desktop_sync_result(
+            user_id, task, message_id, snapshot, chat_id=str(subscription.get("chat_id") or ""),
+        )
     elif message_id:
         reply_or_queue(
             message_id,
@@ -10631,50 +11034,72 @@ def _retry_desktop_result_subscriptions(
 
 def retry_recoverable_runs(
     now: float | None = None, *, force: bool = False, only_turn_id: str | None = None,
+    desktop_queue_only: bool = False,
 ) -> bool:
     with _codex_reconcile_lock:
-        return _retry_recoverable_runs(now, force=force, only_turn_id=only_turn_id)
+        return _retry_recoverable_runs(
+            now, force=force, only_turn_id=only_turn_id, desktop_queue_only=desktop_queue_only,
+        )
 
 
 def _retry_recoverable_runs(
     now: float | None = None, *, force: bool = False, only_turn_id: str | None = None,
+    desktop_queue_only: bool = False,
 ) -> bool:
     timestamp = time.time() if now is None else now
     with _active_runs_lock:
         active_sources = {str(run.get("source_message_id") or "") for run in _active_runs.values()}
     with _state_lock:
         state = load_state()
-        selected = next(
+        selected = min(
             (
                 (turn_id, dict(value))
                 for turn_id, value in recoverable_runs(state).items()
                 if isinstance(value, dict)
+                and (not desktop_queue_only or value.get("backend") == "desktop-queue")
                 and (only_turn_id is None or turn_id == only_turn_id)
                 and str(value.get("source_message_id") or "") not in active_sources
-                and (force or float(value.get("next_check_at") or 0) <= timestamp)
+                and (force or recovery_due_at(value) <= timestamp)
             ),
-            None,
+            key=lambda pair: recovery_due_at(pair[1]),
+            default=None,
         )
     if selected is None:
         return False
     turn_id, recovery = selected
+    try:
+        return recover_one_turn(turn_id, recovery, timestamp)
+    except (OSError, RuntimeError, ValueError, sqlite3.Error, subprocess.SubprocessError):
+        # An unreadable history or a failed transport must not starve other Tasks.
+        with _state_lock:
+            state = load_state()
+            current = recoverable_runs(state).get(str(recovery.get("turn_id") or turn_id))
+            if isinstance(current, dict):
+                current["next_check_at"] = timestamp + 5
+                save_state(state)
+        raise
+
+
+def recover_one_turn(turn_id: str, recovery: dict[str, Any], timestamp: float) -> bool:
     if active_run_for_turn(turn_id) is not None:
         return False
     user_id = str(recovery.get("user_id") or "")
     task_id = str(recovery.get("task", {}).get("id") or "")
     source_message_id = str(recovery.get("source_message_id") or "")
     progress_message_id = str(recovery.get("progress_message_id") or "")
+    desktop_queue = recovery.get("backend") == "desktop-queue"
+    chat_id = str(recovery.get("chat_id") or "")
     task = task_by_id(task_id, user_id) if authorized_user(user_id) else None
+    original_project = recovery.get("task", {}).get("project")
+    if task is None or (original_project and original_project != task.get("project")):
+        remove_recoverable_run(turn_id)
+        return True
     expired = timestamp - float(recovery.get("created_at") or 0) > 24 * 60 * 60
     terminal_status = str(recovery.get("terminal_status") or "")
-    if task is None or expired:
+    if expired:
         snapshot = {
             "status": "missing",
-            "message": (
-                "本次重启恢复已失效：Task 已归档、删除或不再属于你的授权项目。"
-                if task is None
-                else "本次重启恢复已超过 24 小时，请在 Codex Desktop 中查看结果。"
-            ),
+            "message": "本次恢复已超过 24 小时，请在 Codex Desktop 中查看结果。",
         }
     elif terminal_status in {"completed", "failed"}:
         snapshot = {
@@ -10691,13 +11116,17 @@ def _retry_recoverable_runs(
                     state = load_state()
                     current = recoverable_runs(state).get(turn_id)
                     if isinstance(current, dict):
-                        current["next_check_at"] = timestamp + 30
+                        recent = timestamp - float(current.get("created_at") or 0) < 60
+                        current["next_check_at"] = timestamp + (3 if desktop_queue and recent else 30)
                         save_state(state)
             if not resolved_id:
                 return True
             turn_id = resolved_id
+            recovery["turn_id"] = resolved_id
             with _state_lock:
-                recovery = dict(recoverable_runs(load_state())[turn_id])
+                recovery = dict(recoverable_runs(load_state()).get(turn_id) or {})
+            if not recovery:
+                return False
         snapshot = advance_task_turn(
             task_id,
             turn_id,
@@ -10709,12 +11138,17 @@ def _retry_recoverable_runs(
             card_run = dict(recovery)
             card_run.update(
                 {
-                    "status": "桥接已恢复，正在继续等待 Codex 结果",
-                    "outcome": "recovering",
+                    "status": "Codex 正在原 Task 中执行" if desktop_queue else "桥接已恢复，正在继续等待 Codex 结果",
+                    "outcome": "desktop_running" if desktop_queue else "recovering",
+                    "timeline": [] if desktop_queue else recovery.get("timeline", []),
                     "is_current_task": task_is_current(user_id, task_id),
                 }
             )
-            patch_card(progress_message_id, build_run_card(card_run))
+            with result_delivery_scope(user_id, task, chat_id) as allowed:
+                if allowed:
+                    patch_card(progress_message_id, build_run_card(card_run))
+        if desktop_queue and not recovery.get("recovery_announced") and task_is_current(user_id, task_id):
+            update_current_status_card(user_id, task=task)
         with _state_lock:
             state = load_state()
             current = recoverable_runs(state).get(turn_id)
@@ -10725,7 +11159,7 @@ def _retry_recoverable_runs(
                 current["recovery_announced"] = True
                 save_state(state)
         return True
-    if snapshot.get("status") == "missing" and task is not None:
+    if snapshot.get("status") == "missing" and not expired:
         missing_since = float(recovery.get("missing_since") or timestamp)
         if timestamp - missing_since < 60:
             with _state_lock:
@@ -10736,47 +11170,40 @@ def _retry_recoverable_runs(
                     current["next_check_at"] = timestamp + 1
                     save_state(state)
             return True
-    delivery_message_id = progress_message_id
-    if task is not None and not delivery_message_id and source_message_id:
-        delivered, _chat_id, delivery_message_id = reply_card_message(
-            source_message_id,
-            build_desktop_sync_card(task, str(snapshot.get("status") or "missing")),
-            f"restart-recovery-{turn_id}",
-        )
-        if not delivered or not delivery_message_id:
-            with _state_lock:
-                state = load_state()
-                current = recoverable_runs(state).get(turn_id)
-                if isinstance(current, dict):
-                    current["next_check_at"] = timestamp + 2
-                    save_state(state)
-            return True
-    if task is not None and delivery_message_id:
+    result_card = None
+    if desktop_queue:
+        completed = snapshot.get("status") == "completed"
+        result_card = build_run_card({
+            **recovery, "task": task, "timeline": [],
+            "status": "原 Task 已完成" if completed else "原 Task 未完成，请查看回复",
+            "outcome": "completed" if completed else "failed",
+            "is_current_task": task_is_current(user_id, task_id),
+        })
+    if source_message_id or progress_message_id:
+        # A missing card must never block the original reply or consume a run slot.
         deliver_desktop_sync_result(
-            user_id,
-            task,
-            delivery_message_id,
-            snapshot,
-            result_label="重启后结果已恢复",
-            reply_message_id=source_message_id or delivery_message_id,
+            user_id, task, progress_message_id, snapshot,
+            result_label="已完成" if desktop_queue else "重启后结果已恢复",
+            reply_message_id=source_message_id or progress_message_id,
+            result_card=result_card, chat_id=chat_id,
         )
-    elif source_message_id:
-        if progress_message_id:
-            failed_run = dict(recovery)
-            failed_run.update(
-                {
-                    "status": str(snapshot.get("message") or "重启后无法恢复本次运行"),
-                    "outcome": "failed",
-                }
-            )
-            patch_card(progress_message_id, build_run_card(failed_run))
-        reply_or_queue(
-            source_message_id,
-            str(snapshot.get("message") or "重启后无法恢复本次运行。"),
-            "final",
-        )
+        if not progress_message_id:
+            with result_delivery_scope(user_id, task, chat_id) as allowed:
+                if allowed is not False:
+                    queue_pending_result_card(
+                        source_message_id, result_card or build_desktop_sync_card(task, snapshot["status"]),
+                        f"restart-recovery-{turn_id}",
+                    )
+        if recovery.get("sync_message_id"):
+            sync_id = recovery["sync_message_id"]
+            sync_chat = result_chat_id(user_id, sync_id, recovery.get("sync_chat_id") or "")
+            with result_delivery_scope(user_id, task, sync_chat) as allowed:
+                if allowed:
+                    patch_card(sync_id, result_card or build_desktop_sync_card(task, snapshot["status"]))
     remove_recoverable_run(turn_id)
-    log(f"restart recovery finished status={snapshot.get('status')}")
+    if desktop_queue and task_is_current(user_id, task_id):
+        update_current_status_card(user_id, task=task)
+    log(f"recovery finished status={snapshot.get('status')}")
     return True
 
 
@@ -10934,12 +11361,17 @@ def record_task_exchange(
             entry = summaries.get(task_id, {})
             if not isinstance(entry, dict):
                 entry = {}
+            if question or answer:
+                entry.pop("subscription_created_at", None)
             if question:
                 entry["question"] = summary_fragment(question)
                 entry["asked_at"] = time.time()
                 entry.pop("answer", None)
                 entry.pop("completed_at", None)
             if answer:
+                access = _result_access.get()
+                if access and access.get("subscription"):
+                    entry["subscription_created_at"] = access.get("subscription_created_at")
                 entry["answer"] = summary_fragment(answer)
                 entry["completed_at"] = time.time() if completed_at is None else completed_at
             summaries[task_id] = entry
@@ -11111,6 +11543,8 @@ def current_status_card_for_user(
     user_id: str,
     task: dict[str, str],
     change: str = "",
+    *,
+    result_access: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     task_id = str(task["id"])
     with _active_runs_lock:
@@ -11130,8 +11564,21 @@ def current_status_card_for_user(
             and str(entry.get("task", {}).get("id") or "") == task_id
             for entry in pending_inputs(state)
         )
+        desktop_turn = desktop_queue_turn(state, user_id, task_id)
+        if desktop_turn and not matching_runs:
+            if desktop_turn.startswith("pending:"):
+                queued += 1
+            else:
+                status = "Codex 正在原 Task 中执行"
+                matching_runs.append(recoverable_runs(state)[desktop_turn])
         summaries = state.get("task_summaries", {}).get(user_id, {})
         recent_exchange = summaries.get(task_id, {}) if isinstance(summaries, dict) else {}
+        if isinstance(recent_exchange, dict) and "subscription_created_at" in recent_exchange:
+            created_at = recent_exchange["subscription_created_at"]
+            if not same_subscription(user_task_subscriptions(state, user_id).get(task_id), created_at):
+                recent_exchange = {}
+            elif result_access is not None:
+                result_access.update(subscription=True, subscription_created_at=created_at)
         favorites, _recent, _scope = task_preferences(state, user_id)
     if not matching_runs and queued:
         status = "等待执行"
@@ -11173,14 +11620,24 @@ def update_current_status_card(
         return False
     if not message_id and not ensure:
         return False
-    card = current_status_card_for_user(user_id, task, change)
-    if message_id and patch_card(message_id, card):
-        return True
+    access = {"user_id": user_id, "task_id": task["id"], "project": task["project"]}
+    card = current_status_card_for_user(user_id, task, change, result_access=access)
+    if message_id:
+        target = result_chat_id(user_id, message_id, str(record.get("chat_id") or ""))
+        with _result_scope(dict(access, chat_id=target)) as allowed:
+            if allowed is False:
+                return False
+            if allowed is None:
+                queue_pending_card_patch(message_id, card, "Task 授权暂时无法核实")
+                return False
+            if patch_card(message_id, card):
+                return True
+    allowed = result_permission(access, direct=True)
+    if allowed is False:
+        return False
     kind = f"current-status-{uuid.uuid4().hex}"
-    success, chat_id, new_message_id = send_card(
-        user_id,
-        card,
-        kind,
+    success, chat_id, new_message_id = (
+        send_card(user_id, card, kind) if allowed else (False, None, None)
     )
     if not success or not new_message_id:
         if ensure and not message_id:
@@ -11190,6 +11647,7 @@ def update_current_status_card(
                 kind,
                 "当前 Task 状态卡片发送失败",
                 context_type_override="current_status",
+                result_access=access,
             )
         return False
     if message_id:
@@ -11262,11 +11720,13 @@ def schedule_user_task_identity_refresh(
     change: str = "",
     task: dict[str, str] | None = None,
 ) -> None:
+    access = _result_access.get()
     with _identity_refresh_condition:
         _identity_refresh_pending[user_id] = (
             change,
             dict(task) if task is not None else None,
             time.monotonic(),
+            access if access and access.get("subscription") else None,
         )
         _identity_refresh_condition.notify()
 
@@ -11294,7 +11754,7 @@ def identity_refresh_loop() -> None:
             if not tracked_operation_started(allow_quiescing_root=True):
                 return
             if _identity_refresh_pending:
-                user_id, (change, task, queued_at) = _identity_refresh_pending.popitem()
+                user_id, (change, task, queued_at, access) = _identity_refresh_pending.popitem()
                 operation = "identity_refresh"
             else:
                 task_id, queued_at = _queued_card_refresh_pending.popitem()
@@ -11302,7 +11762,8 @@ def identity_refresh_loop() -> None:
         started = time.monotonic()
         try:
             if operation == "identity_refresh":
-                refresh_user_task_identity_cards(user_id, change, task)
+                if result_permission(access):
+                    refresh_user_task_identity_cards(user_id, change, task)
             else:
                 refresh_queued_cards(task_id)
         except Exception as exc:
@@ -12363,6 +12824,33 @@ def pending_inputs(state: dict[str, Any]) -> list[dict[str, Any]]:
     return pending
 
 
+def claimed_inputs(state: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    # Only unsubmitted local inputs live here. A submission replaces its claim
+    # with a pending: receipt in the same state write, before contacting Codex.
+    return state.setdefault("claimed_inputs", {})
+
+
+def recover_unready_inputs() -> None:
+    with _state_lock:
+        state = load_state()
+        entries = pending_inputs(state)
+        claims = state.pop("claimed_inputs", {})
+        entries[:0] = list(claims.values())
+        changed = bool(claims)
+        for item in entries:
+            if isinstance(item, dict) and item.get("ready") is False:
+                item["ready"] = True
+                changed = True
+        # A restart may have interrupted the event handler before its final receipt.
+        sources = [
+            str(item["source_message_id"])
+            for item in [*entries, *recoverable_runs(state).values()]
+            if isinstance(item, dict) and item.get("source_message_id")
+        ]
+        if record_processed_events(state, sources) or changed:
+            save_state(state)
+
+
 def pending_cli_fallbacks(state: dict[str, Any]) -> dict[str, dict[str, Any]]:
     pending = state.setdefault("pending_cli_fallbacks", {})
     if not isinstance(pending, dict):
@@ -12451,6 +12939,9 @@ def remember_cli_fallback(
     }
     with _state_lock:
         state = load_state()
+        original = run.get("queue_entry")
+        if original and not claimed_inputs(state).pop(original["queue_id"], None):
+            return ""
         pending = pending_cli_fallbacks(state)
         prune_cli_fallbacks(state, now)
         pending[fallback_id] = entry
@@ -12525,19 +13016,32 @@ def cancel_pending_input(
     user_id: str,
     chat_id: str,
 ) -> dict[str, Any] | None:
-    with _state_lock:
+    def matches(entry: Any) -> bool:
+        return (
+            isinstance(entry, dict) and entry.get("queue_id") == queue_id
+            and entry.get("user_id") == user_id
+            and (not chat_id or entry.get("chat_id") == chat_id)
+        )
+
+    with _active_runs_lock, _state_lock:
         state = load_state()
         entries = pending_inputs(state)
         for index, entry in enumerate(entries):
-            if (
-                isinstance(entry, dict)
-                and entry.get("queue_id") == queue_id
-                and entry.get("user_id") == user_id
-                and (not chat_id or entry.get("chat_id") == chat_id)
-            ):
+            if matches(entry):
                 removed = entries.pop(index)
                 save_state(state)
                 return removed
+        claims = claimed_inputs(state)
+        if matches(claims.get(queue_id)):
+            removed = claims.pop(queue_id)
+            save_state(state)
+            for run in _active_runs.values():
+                if matches(run.get("queue_entry")):
+                    run["queue_canceled"] = True
+                    run["cancel_event"].set()
+            return removed
+        if any(matches(item) for item in recoverable_runs(state).values()):
+            return {"already_submitted": True}
     return None
 
 
@@ -12567,6 +13071,15 @@ def register_active_run(run: dict[str, Any]) -> None:
     write_runtime_status()
 
 
+def desktop_queue_slots(state: dict[str, Any]) -> int:
+    # Include work handed off to the writer, without counting its live worker twice.
+    return sum(
+        isinstance(entry, dict) and entry.get("backend") == "desktop-queue"
+        and entry.get("run_id") not in _active_runs
+        for entry in recoverable_runs(state).values()
+    )
+
+
 def claim_active_run(run: dict[str, Any]) -> bool:
     with _active_runs_lock:
         thread_id = str(run["task"]["id"])
@@ -12584,16 +13097,25 @@ def claim_active_run(run: dict[str, Any]) -> bool:
             run["active_run_count"] = len(running)
             return False
         with _state_lock:
+            state = load_state()
             if any(
                 isinstance(entry, dict) and str(entry.get("task", {}).get("id") or "") == thread_id
-                for entry in recoverable_runs(load_state()).values()
+                for entry in recoverable_runs(state).values()
             ):
                 run["queue_reason"] = "unconfirmed_previous"
                 run["active_run_count"] = len(running)
                 return False
-        if len(running) >= MAX_CONCURRENT_RUNS:
+            if any(
+                isinstance(entry, dict) and str(entry.get("task", {}).get("id") or "") == thread_id
+                for entry in pending_inputs(state)
+            ):
+                run["queue_reason"] = "same_task"
+                run["active_run_count"] = len(running)
+                return False
+            used = len(running) + desktop_queue_slots(state)
+        if used >= MAX_CONCURRENT_RUNS:
             run["queue_reason"] = "global_limit"
-            run["active_run_count"] = len(running)
+            run["active_run_count"] = used
             return False
         _active_runs[str(run["run_id"])] = run
     write_runtime_status()
@@ -12688,6 +13210,15 @@ def persist_recoverable_run(run: dict[str, Any]) -> bool:
         entry["terminal_message"] = str(snapshot.get("message") or "")
     with _state_lock:
         state = load_state()
+        original = run.get("queue_entry")
+        if original:
+            queue_id = original["queue_id"]
+            entry["queue_id"] = queue_id
+            if turn_id.startswith("pending:"):
+                if run["cancel_event"].is_set() or not claimed_inputs(state).pop(queue_id, None):
+                    return False
+            else:
+                recoverable_runs(state).pop("pending:" + feishu_client_message_id(run), None)
         existing = recoverable_runs(state).get(turn_id)
         if isinstance(existing, dict):
             entry["created_at"] = float(existing.get("created_at") or entry["created_at"])
@@ -12703,6 +13234,8 @@ def persist_recoverable_run(run: dict[str, Any]) -> bool:
             )
             for key in (
                 "recovery_announced",
+                "sync_message_id",
+                "sync_chat_id",
                 "missing_since",
                 "terminal_status",
                 "terminal_message",
@@ -12723,6 +13256,18 @@ def remove_recoverable_run(turn_id: str) -> None:
             save_state(state)
 
 
+def withdraw_unsent_submission(run: dict[str, Any], pending_id: str) -> None:
+    # Only a definite refusal (or a request never sent) can undo the handoff.
+    with _state_lock:
+        state = load_state()
+        entry = recoverable_runs(state).pop(pending_id, None)
+        if entry is None:
+            return
+        if entry.get("queue_id") and not run["cancel_event"].is_set():
+            claimed_inputs(state)[entry["queue_id"]] = run["queue_entry"]
+        save_state(state)
+
+
 def prepare_active_run_recovery() -> None:
     with _active_runs_lock:
         runs = [
@@ -12737,6 +13282,14 @@ def prepare_active_run_recovery() -> None:
         message_id = str(run.get("progress_message_id") or "")
         if not message_id:
             continue
+        if run.get("queue_entry") and not turn_id:
+            with _state_lock:
+                queued = claimed_inputs(load_state()).get(run["queue_entry"]["queue_id"])
+            if queued:
+                patch_card(message_id, build_queued_card(queued, 1, "消息已保留，桥接重启后自动继续"))
+                continue
+            if run.get("queue_canceled"):
+                continue
         card_run = dict(run)
         card_run.update(
             {
@@ -12791,7 +13344,16 @@ def new_run(
         run["progress_message_id"] = progress_message_id
     if queue_entry is not None:
         run["queue_entry"] = queue_entry
+        run["writer_retry"] = queue_entry.get("queue_reason") == "writer_conflict"
     return run
+
+
+def refresh_accepted_input_status(user_id: str) -> None:
+    # A failed status refresh must not undo deduplication for an accepted input.
+    try:
+        update_current_status_card(user_id)
+    except sqlite3.OperationalError as exc:
+        note_task_database_failure(exc, "accepted-input-status")
 
 
 def start_claimed_run(
@@ -12804,7 +13366,8 @@ def start_claimed_run(
 ) -> None:
     message_id = str(run["source_message_id"])
     existing_progress_id = str(run.get("progress_message_id") or "")
-    if existing_progress_id:
+    quiet_retry = run.get("writer_retry")
+    if existing_progress_id and not quiet_retry:
         if not patch_card(existing_progress_id, build_run_card(run)):
             reply(
                 message_id,
@@ -12816,7 +13379,7 @@ def start_claimed_run(
                 + "排队消息已开始执行，完成后会自动回复结果。",
                 f"queued-running-{run['run_id']}",
             )
-    else:
+    elif not existing_progress_id:
         try:
             card_sent, progress_message_id = reply_card_message(
                 message_id,
@@ -12828,7 +13391,7 @@ def start_claimed_run(
             card_sent, progress_message_id = False, None
         if card_sent and progress_message_id:
             run["progress_message_id"] = progress_message_id
-        else:
+        elif not quiet_retry:
             reply(
                 message_id,
                 task_status_prefix(
@@ -12845,7 +13408,8 @@ def start_claimed_run(
         name=f"codex-feishu-run-{str(run['run_id'])[:8]}",
     )
     run["worker"] = worker
-    update_current_status_card(str(run["user_id"]))
+    if not quiet_retry:
+        refresh_accepted_input_status(str(run["user_id"]))
 
 
 def cli_fallback_entry(
@@ -12880,15 +13444,16 @@ def remove_cli_fallback(fallback_id: str) -> dict[str, Any] | None:
 def start_next_queued_input(task_id: str, now: float | None = None) -> bool:
     timestamp = time.time() if now is None else now
     with _active_runs_lock:
-        if sum(
-            item.get("outcome") in {"running", "approval"}
-            for item in _active_runs.values()
-        ) >= MAX_CONCURRENT_RUNS:
-            return False
         if active_run_for_task(task_id) is not None:
             return False
+        running = sum(
+            item.get("outcome") in {"running", "approval"}
+            for item in _active_runs.values()
+        )
         with _state_lock:
             state = load_state()
+            if running + desktop_queue_slots(state) >= MAX_CONCURRENT_RUNS:
+                return False
             if any(
                 isinstance(entry, dict) and str(entry.get("task", {}).get("id") or "") == task_id
                 for entry in recoverable_runs(state).values()
@@ -12901,14 +13466,24 @@ def start_next_queued_input(task_id: str, now: float | None = None) -> bool:
                     for index, entry in enumerate(entries)
                     if isinstance(entry, dict)
                     and str(entry.get("task", {}).get("id") or "") == task_id
-                    and entry.get("ready") is not False
-                    and float(entry.get("available_at") or 0) <= timestamp
                 ),
                 None,
             )
             if selected_index is None:
                 return False
-            entry = entries.pop(selected_index)
+            entry = entries[selected_index]
+            if entry.get("ready") is False or float(entry.get("available_at") or 0) > timestamp:
+                return False
+            # A lock cannot identify its owner. Recheck through Codex periodically
+            # in case the shared service has since acquired the same Task.
+            if (
+                entry.get("queue_reason") == "writer_conflict"
+                and timestamp < float(entry.get("writer_recheck_at") or 0)
+                and codex_writer_locked(task_id)
+            ):
+                return False
+            claimed_inputs(state)[entry["queue_id"]] = entries.pop(selected_index)
+            record_processed_events(state, [str(entry["source_message_id"])])
             save_state(state)
         task = entry["task"]
         run = new_run(
@@ -12923,7 +13498,7 @@ def start_next_queued_input(task_id: str, now: float | None = None) -> bool:
         )
         _active_runs[str(run["run_id"])] = run
         write_runtime_status()
-    start_claimed_run(
+    args = (
         run,
         str(entry.get("content") or ""),
         list(entry.get("image_keys") or []),
@@ -12931,23 +13506,45 @@ def start_next_queued_input(task_id: str, now: float | None = None) -> bool:
         str(entry.get("raw_content") or ""),
         str(entry.get("message_type") or "text"),
     )
-    refresh_queued_cards(task_id)
-    log("queued input started")
+    try:
+        start_claimed_run(*args)
+    except (OSError, RuntimeError, sqlite3.OperationalError, subprocess.TimeoutExpired) as exc:
+        if "worker" in run:
+            raise
+        log(f"queued worker start failed error={type(exc).__name__}")
+        run["retry_unsubmitted"] = True
+        try:
+            queue_busy_run(*args)
+        finally:
+            remove_active_run(str(run["run_id"]))
+        return False
+    if not run.get("writer_retry"):
+        refresh_queued_cards(task_id)
+    log("queued input attempt started")
     return True
 
 
-def start_pending_inputs(now: float | None = None) -> None:
+def start_pending_inputs(now: float | None = None) -> bool:
+    """Start ready local inputs and report any due cross-process handoffs."""
+    timestamp = time.time() if now is None else now
     with _state_lock:
+        state = load_state()
         task_ids = list(
             dict.fromkeys(
                 str(entry.get("task", {}).get("id") or "")
-                for entry in pending_inputs(load_state())
+                for entry in pending_inputs(state)
                 if isinstance(entry, dict)
             )
+        )
+        desktop_due = any(
+            isinstance(entry, dict) and entry.get("backend") == "desktop-queue"
+            and recovery_due_at(entry) <= timestamp
+            for entry in recoverable_runs(state).values()
         )
     for task_id in task_ids:
         if task_id:
             start_next_queued_input(task_id, now)
+    return desktop_due
 
 
 def run_timeline_kind(status: str, outcome: str | None) -> tuple[str, str]:
@@ -13357,13 +13954,17 @@ def record_shared_submission_turn(task_id: str, turn: dict[str, Any]) -> None:
             entry = pending.pop(key)
             entry["turn_id"] = str(turn["id"])
             entry["next_check_at"] = 0
-            pending.setdefault(entry["turn_id"], entry)
-            owners = state.setdefault("bridge_turn_owners", {})
-            owners[entry["turn_id"]] = str(entry.get("user_id") or "")
-            turns = state.setdefault("bridge_turns", [])
-            if entry["turn_id"] not in turns:
-                turns.append(entry["turn_id"])
-            state["bridge_turns"] = turns[-200:]
+            entry = pending.setdefault(entry["turn_id"], entry)
+            owner = str(entry.get("user_id") or "")
+            record_turn_owner(state, entry["turn_id"], owner)
+            manual = desktop_result_subscriptions(state).get(owner)
+            if (
+                isinstance(manual, dict) and manual.get("task_id") == task_id
+                and manual.get("turn_id") == entry["turn_id"]
+            ):
+                entry["sync_message_id"] = str(manual.get("message_id") or "")
+                entry["sync_chat_id"] = str(manual.get("chat_id") or "")
+                desktop_result_subscriptions(state).pop(owner)
         if matched:
             save_state(state)
     if matched:
@@ -13392,10 +13993,21 @@ def reconcile_pending_submission(turn_id: str, recovery: dict[str, Any]) -> str:
                     record_shared_submission_turn(task_id, turn)
                     return str(turn["id"])
                 if turn.get("id") == previous or (turn.get("startedAt") and turn["startedAt"] < cutoff):
-                    return ""
-            cursor = page.get("nextCursor")
+                    cursor = None
+                    break
+            else:
+                cursor = page.get("nextCursor")
             if not cursor:
-                return ""
+                break
+        # Resume only the matching queue head via a persistent service. Never
+        # send another add/start, including when the original response was lost.
+        can_resume = recovery.get("backend") == "desktop-queue" and client.shared_daemon
+        if can_resume and codex_writer_locked(task_id) is not True:
+            waiting = client.request("thread/queue/list", {"threadId": task_id}, timeout=5)
+            entries = waiting.get("data") or []
+            if entries and entries[0].get("clientUserMessageId") == client_id:
+                client.request("thread/resume", {"threadId": task_id, "excludeTurns": True}, timeout=5)
+        return ""
 
 
 def handle_shared_codex_event(frame: dict[str, Any]) -> None:
@@ -13412,7 +14024,7 @@ def handle_shared_codex_event(frame: dict[str, Any]) -> None:
         record_shared_submission_turn(task_id, turn)
         run = active_run_for_task(task_id)
         if run is not None:
-            expected = str(uuid.uuid5(uuid.NAMESPACE_URL, "feishu:" + str(run["source_message_id"])))
+            expected = feishu_client_message_id(run)
             if any(isinstance(item, dict) and item.get("type") == "userMessage" and item.get("clientId") == expected for item in turn.get("items", [])):
                 remember_bridge_turn(str(turn.get("id") or ""), str(run["user_id"]))
         status = "running" if method == "turn/started" else "idle" if turn.get("status") in {"completed", "interrupted"} else "error"
@@ -13433,38 +14045,34 @@ def reconcile_shared_codex_results() -> None:
 def _reconcile_shared_codex_results() -> None:
     if time.monotonic() < _task_db_retry_after:
         raise RuntimeError("Task database is temporarily unavailable")
-    with _state_lock:
-        pending = [
-            (turn_id, dict(entry))
-            for turn_id, entry in recoverable_runs(load_state()).items()
-            if turn_id.startswith("pending:") and isinstance(entry, dict)
-            and authorized_user(str(entry.get("user_id") or ""))
-        ]
-    for turn_id, recovery in pending:
-        task_id = str(recovery.get("task", {}).get("id") or "")
-        if task_by_id(task_id, str(recovery["user_id"])) is not None:
-            reconcile_pending_submission(turn_id, recovery)
-    poll_task_subscriptions()
-    poll_promlight_task_statuses()
-    with _state_lock:
-        desktop_users = list(desktop_result_subscriptions(load_state()))
-    for user_id in desktop_users:
-        retry_desktop_result_subscriptions(force=True, only_user_id=user_id)
+    # Resolve each sender once before subscriptions inspect turn ownership.
     with _state_lock:
         recovery_ids = list(recoverable_runs(load_state()))
     for turn_id in recovery_ids:
-        retry_recoverable_runs(force=True, only_turn_id=turn_id)
+        try:
+            retry_recoverable_runs(force=True, only_turn_id=turn_id)
+        except (OSError, RuntimeError, ValueError, sqlite3.Error, subprocess.SubprocessError) as exc:
+            log(f"shared recovery deferred error={type(exc).__name__}")
+    with _state_lock:
+        desktop_users = list(desktop_result_subscriptions(load_state()))
+    for user_id in desktop_users:
+        try:
+            retry_desktop_result_subscriptions(force=True, only_user_id=user_id)
+        except (OSError, RuntimeError, ValueError, sqlite3.Error, subprocess.SubprocessError) as exc:
+            log(f"desktop handoff deferred error={type(exc).__name__}")
+    poll_task_subscriptions()
+    poll_promlight_task_statuses()
     if time.monotonic() < _task_db_retry_after:
         raise RuntimeError("Task database is temporarily unavailable")
 
 
 def observe_codex_events() -> None:
     global _shared_codex_observer
-    if not (HOME / ".codex/app-server-control/app-server-control.sock").exists():
+    if not shared_codex_socket_available():
         task_subscription_approval_observer_loop()
         return
     _shared_codex_observer = SharedEventObserver(
-        codex_app_server_client, shared_codex_targets, handle_shared_codex_event,
+        lambda: codex_app_server_client(shared_only=True), shared_codex_targets, handle_shared_codex_event,
         reconcile_shared_codex_results, STATE_PATH, _shutdown_event, _update_quiesce_requested,
     )
     _shared_codex_observer.run()
@@ -13684,21 +14292,26 @@ def handle_subscription_approval_action(
         )
 
 
+def record_turn_owner(state: dict[str, Any], turn_id: str, user_id: str) -> None:
+    turns = [str(item) for item in state.get("bridge_turns", [])]
+    if turn_id not in turns:
+        turns.append(turn_id)
+    state["bridge_turns"] = turns[-200:]
+    owners = state.get("bridge_turn_owners")
+    if not isinstance(owners, dict):
+        owners = {}
+    if user_id:
+        owners[turn_id] = user_id
+    state["bridge_turn_owners"] = {key: owners[key] for key in state["bridge_turns"] if key in owners}
+
+
 def remember_bridge_turn(turn_id: str, user_id: str = "") -> None:
     with _state_lock:
         state = load_state()
-        turns = [str(item) for item in state.get("bridge_turns", [])]
-        if turn_id not in turns:
-            turns.append(turn_id)
-        state["bridge_turns"] = turns[-200:]
-        owners = state.setdefault("bridge_turn_owners", {})
-        if not isinstance(owners, dict):
-            owners = {}
-        if user_id:
-            owners[turn_id] = user_id
-        state["bridge_turn_owners"] = {
-            key: value for key, value in owners.items() if key in state["bridge_turns"]
-        }
+        owners = state.get("bridge_turn_owners")
+        if user_id and isinstance(owners, dict) and owners.get(turn_id) == user_id:
+            return
+        record_turn_owner(state, turn_id, user_id)
         save_state(state)
 
 
@@ -13718,6 +14331,10 @@ def wait_for_desktop_turn(
     cancelled_at: float | None = None
     last_elapsed_update = 0.0
     images: list[str] = []
+    # A previous turn can still finish between taking the offset and connecting.
+    # Older IPC logs sometimes omit task_started; wait for a matching terminal.
+    active_turn = ""
+    untagged: list[str] = []
     history = (
         rollout_path.open("r", encoding="utf-8")
         if not thread_id and rollout_path is not None and rollout_path.is_file()
@@ -13780,10 +14397,7 @@ def wait_for_desktop_turn(
             if not line:
                 time.sleep(0.25)
                 continue
-            try:
-                record = json.loads(line)
-            except json.JSONDecodeError:
-                continue
+            record = rollout_record(line)
             payload = record.get("payload")
             if not isinstance(payload, dict):
                 continue
@@ -13815,13 +14429,25 @@ def wait_for_desktop_turn(
                     "agent_message_content_delta",
                 }:
                     on_progress("正在整理回复")
+            if event_type == "task_started":
+                untagged.clear()
+                active_turn = str(payload.get("turn_id") or "")
+            elif event_type in {"task_complete", "task_failed", "turn_aborted"}:
+                if payload.get("turn_id") == turn_id:
+                    images.extend(image for image in untagged if image not in images)
+                untagged.clear()
+                active_turn = ""
             if event_type == "image_generation_end":
+                owner = payload.get("turn_id") or active_turn
+                if owner and owner != turn_id:
+                    continue
                 image = normalized_image_reference(
                     str(payload.get("saved_path") or ""),
                     trusted_local=True,
                 )
-                if image is not None and image not in images:
-                    images.append(image)
+                target = images if owner else untagged
+                if image is not None and image not in target:
+                    target.append(image)
                 continue
             if payload.get("turn_id") != turn_id:
                 continue
@@ -13958,6 +14584,18 @@ def run_codex_via_desktop(
             working_directory = task_working_directory(thread_id)
             if working_directory:
                 turn_request["cwd"] = working_directory
+            run = active_run_for_task(thread_id)
+            if cancel_event is not None and cancel_event.is_set():
+                if cancel_confirmed is not None:
+                    cancel_confirmed.set()
+                return "failed", "已按你的要求停止运行。", []
+            pending_id = ""
+            if run is not None and run.get("queue_entry"):
+                turn_request["clientUserMessageId"] = feishu_client_message_id(run)
+                pending_id = "pending:" + turn_request["clientUserMessageId"]
+                if not persist_recoverable_run({**run, "turn_id": pending_id}):
+                    run["cancel_confirmed"].set()
+                    return "failed", "已取消排队。", []
             turn_request_attempted = True
             send_ipc_message(
                 connection,
@@ -13983,16 +14621,21 @@ def run_codex_via_desktop(
             response = wait_for_ipc_response(connection, request_id)
             if response.get("resultType") != "success":
                 error = " ".join(str(response.get("error") or "unknown error").split())[-2000:]
+                busy = any(marker in error.lower() for marker in ("active turn", "already running", "busy"))
+                if pending_id and (busy or error == "no-client-found"):
+                    withdraw_unsent_submission(run, pending_id)
                 if error == "no-client-found":
                     log("desktop unavailable reason=no-client-found")
                     return "unavailable", "no-client-found", []
                 log(f"desktop turn failed error={error}")
-                if any(marker in error.lower() for marker in ("active turn", "already running", "busy")):
+                if busy:
                     return (
                         "failed",
                         "当前 task 正在运行，请稍后重试。",
                         [],
                     )
+                if pending_id:
+                    return "failed", "未能确认 Codex Desktop 是否已接收，本条不会再次提交。", []
                 return (
                     "failed",
                     "没有成功发送到 Codex Desktop。详细原因已记录到 Mac 的桥接日志。",
@@ -14034,6 +14677,8 @@ def run_codex_via_desktop(
             return ("completed" if success else "failed"), result, images
     except (ConnectionError, FileNotFoundError, socket.timeout) as exc:
         if turn_confirmed:
+            if run is not None:
+                run["submission_uncertain"] = True
             log(f"desktop turn monitoring failed: {type(exc).__name__}")
             return (
                 "failed",
@@ -14059,6 +14704,8 @@ def run_codex_via_desktop(
     except (OSError, RuntimeError, ValueError, KeyError, json.JSONDecodeError) as exc:
         log(f"desktop IPC failed: {type(exc).__name__}: {exc}")
         if turn_confirmed:
+            if run is not None:
+                run["submission_uncertain"] = True
             return (
                 "failed",
                 "Codex Desktop 已开始运行，但桥接未能继续读取运行状态。"
@@ -14074,6 +14721,45 @@ def run_codex_via_desktop(
             )
         log("desktop unavailable reason=ipc-initialize-failed")
         return "unavailable", "ipc-initialize-failed", []
+
+
+def feishu_client_message_id(run: dict[str, Any]) -> str:
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, "feishu:" + str(run["source_message_id"])))
+
+
+def enqueue_desktop_text(client: AppServerClient, run: dict[str, Any], prompt: str) -> bool:
+    """Hand off once to the existing writer. Only a matching turn proves execution."""
+    task_id = str(run["task"]["id"])
+    with _state_lock:
+        if load_state().get("pending_task_settings", {}).get(task_id):
+            return False  # The native queue inherits the writer's settings.
+    if not authorized_user(run["user_id"]) or task_by_id(task_id, run["user_id"]) is None:
+        raise RuntimeError("Task 已归档或不在当前授权范围。")
+    client_id = feishu_client_message_id(run)
+    pending_id = "pending:" + client_id
+    if not persist_recoverable_run({**run, "turn_id": pending_id, "backend": "desktop-queue"}):
+        return False
+    if run["cancel_event"].is_set():
+        remove_recoverable_run(pending_id)
+        return False
+    run["desktop_queue"] = "desktop_checking"
+    try:
+        result = client.request("thread/queue/add", {
+            "threadId": task_id, "clientUserMessageId": client_id,
+            "input": codex_turn_input(prompt, []),
+        }, timeout=10)
+    except AppServerError as exc:
+        error = exc.server_error if isinstance(exc.server_error, dict) else {}
+        if not exc.request_sent or error.get("code") in {-32600, -32601, -32602}:
+            run.pop("desktop_queue", None)
+            withdraw_unsent_submission(run, pending_id)
+            return False
+        # A lost response can still mean the writer has already taken the input.
+        return True
+    entry = result.get("queuedSubmission") if isinstance(result, dict) else None
+    if isinstance(entry, dict) and entry.get("clientUserMessageId") == client_id and entry.get("id"):
+        run["desktop_queue"] = "desktop_queued"
+    return True
 
 
 def run_codex_via_app_server(
@@ -14094,6 +14780,7 @@ def run_codex_via_app_server(
     submitted = False
     turn_id = ""
     pending_submission_id = ""
+    stage = "initialize"
     run = active_run_for_task(thread_id)
     final_items: dict[str, str] = {}
     other_items: dict[str, str] = {}
@@ -14101,7 +14788,8 @@ def run_codex_via_app_server(
     try:
         with codex_app_server_client() as client:
             client.initialize()
-            stored = client.request("thread/read", {"threadId": thread_id, "includeTurns": False})
+            stage = "thread/read"
+            stored = client.request(stage, {"threadId": thread_id, "includeTurns": False})
             thread = stored.get("thread", {})
             if thread.get("id") != thread_id:
                 raise RuntimeError("Codex 返回了其他 Task，本条消息未提交。")
@@ -14110,7 +14798,26 @@ def run_codex_via_app_server(
             compatible, message = cli_resume_preflight(None, task_version=str(thread.get("cliVersion") or ""))
             if not compatible:
                 return False, message, []
-            resumed = client.request("thread/resume", {"threadId": thread_id, "excludeTurns": True})
+            stage = "thread/resume"
+            try:
+                resumed = client.request(stage, {"threadId": thread_id, "excludeTurns": True})
+            except AppServerError as exc:
+                error = exc.server_error if isinstance(exc.server_error, dict) else {}
+                if "already has an active writer" not in str(error.get("message") or "").lower():
+                    raise
+                if run is not None:
+                    if (
+                        run.get("source_message_id") and prompt.strip()
+                        and not input_images and not input_files and not run.get("attachment_count")
+                        and enqueue_desktop_text(client, run, prompt)
+                    ):
+                        return False, "", []
+                    if run["cancel_event"].is_set():
+                        run["cancel_confirmed"].set()
+                        return False, "已按你的要求停止运行。", []
+                    run["writer_conflict"] = True
+                log("app-server write conflict stage=thread/resume submitted=false")
+                return False, "当前 task 正在运行，请稍后重试。", []
             if resumed.get("thread", {}).get("id") != thread_id:
                 raise RuntimeError("Codex 未恢复原 Task，本条消息未提交。")
             if run is not None:
@@ -14129,13 +14836,15 @@ def run_codex_via_app_server(
             request.update(settings)
             if run is not None:
                 run["submitted_settings"] = settings
-                request["clientUserMessageId"] = str(uuid.uuid5(
-                    uuid.NAMESPACE_URL, "feishu:" + str(run["source_message_id"])
-                ))
+                request["clientUserMessageId"] = feishu_client_message_id(run)
                 pending_submission_id = "pending:" + request["clientUserMessageId"]
-                persist_recoverable_run({**run, "turn_id": pending_submission_id})
+                if not persist_recoverable_run({**run, "turn_id": pending_submission_id}):
+                    pending_submission_id = ""
+                    run["cancel_confirmed"].set()
+                    return False, "已取消排队。", []
+            stage = "turn/start"
             submitted = True
-            started = client.request("turn/start", request)
+            started = client.request(stage, request)
             turn_id = str(started.get("turn", {}).get("id") or "")
             if not turn_id:
                 raise RuntimeError("Codex 已接收请求，但没有返回本轮标识。")
@@ -14217,21 +14926,28 @@ def run_codex_via_app_server(
                 text = "\n\n".join(value.strip() for value in (final_items or other_items).values() if value.strip())
                 return True, text or "Codex 已完成，但没有返回文字结果。", images
     except AppServerError as exc:
-        error = json.dumps(exc.server_error, ensure_ascii=False).lower() if exc.server_error else ""
-        if not turn_id and (exc.server_error or not exc.request_sent):
+        error = exc.server_error if isinstance(exc.server_error, dict) else {}
+        message = str(error.get("message") or "").lower()
+        busy = any(
+            marker in message for marker in ("active turn", "already running", "thread is busy", "task is busy")
+        )
+        if not turn_id and (not exc.request_sent or busy or error.get("code") in {-32600, -32601, -32602}):
             submitted = False
-        if not turn_id and exc.server_error and any(
-            marker in error for marker in ("active turn", "already running", "busy", "another process", "in use", "writer")
-        ):
-            if "writer" in error and run is not None:
-                run["desktop_connection_migration"] = True
+        if not turn_id and stage != "initialize" and busy:
             return False, "当前 task 正在运行，请稍后重试。", []
+        # A lost initialize/read/resume response cannot have submitted the input.
+        if run is not None and run.get("queue_entry") and not submitted and (
+            not exc.request_sent or (stage != "turn/start" and exc.server_error is None)
+        ):
+            run["retry_unsubmitted"] = True
         log(f"app-server run failed submitted={submitted} confirmed={bool(turn_id)} error={type(exc).__name__}")
     except (OSError, RuntimeError, ValueError, sqlite3.Error, queue.Empty) as exc:
+        if isinstance(exc, sqlite3.OperationalError) and not submitted and run is not None and run.get("queue_entry"):
+            raise
         log(f"app-server run failed submitted={submitted} confirmed={bool(turn_id)} error={type(exc).__name__}")
     finally:
         if pending_submission_id and not submitted:
-            remove_recoverable_run(pending_submission_id)
+            withdraw_unsent_submission(run, pending_submission_id)
         if run is not None:
             run.pop("app_server_client", None)
     if submitted:
@@ -14351,33 +15067,42 @@ def processed_event_seen(
     return isinstance(processed, list) and key in processed
 
 
+def record_processed_events(
+    state: dict[str, Any], keys: list[str], now: float | None = None,
+) -> bool:
+    timestamp = time.time() if now is None else now
+    if all(processed_event_seen(state, key, timestamp) for key in keys):
+        return False
+    recent = state.get("processed_events")
+    if not isinstance(recent, dict):
+        recent = {}
+    recent = {
+        str(event_key): float(recorded_at)
+        for event_key, recorded_at in recent.items()
+        if isinstance(event_key, str)
+        and isinstance(recorded_at, (int, float))
+        and timestamp - float(recorded_at) <= PROCESSED_EVENT_TTL_SECONDS
+    }
+    for key in keys:
+        recent.setdefault(key, timestamp)
+    if len(recent) > MAX_PROCESSED_EVENTS:
+        recent = dict(
+            sorted(recent.items(), key=lambda item: item[1])[-MAX_PROCESSED_EVENTS:]
+        )
+    state["processed_events"] = recent
+    state["processed"] = list(recent)[-200:]
+    return True
+
+
 def mark_processed(
     state: dict[str, Any],
     key: str,
     now: float | None = None,
 ) -> bool:
     with _state_lock:
-        timestamp = time.time() if now is None else now
         current = load_state()
-        if processed_event_seen(current, key, timestamp):
+        if not record_processed_events(current, [key], now):
             return False
-        recent = current.get("processed_events")
-        if not isinstance(recent, dict):
-            recent = {}
-        recent = {
-            str(event_key): float(recorded_at)
-            for event_key, recorded_at in recent.items()
-            if isinstance(event_key, str)
-            and isinstance(recorded_at, (int, float))
-            and timestamp - float(recorded_at) <= PROCESSED_EVENT_TTL_SECONDS
-        }
-        recent[key] = timestamp
-        if len(recent) > MAX_PROCESSED_EVENTS:
-            recent = dict(
-                sorted(recent.items(), key=lambda item: item[1])[-MAX_PROCESSED_EVENTS:]
-            )
-        current["processed_events"] = recent
-        current["processed"] = list(recent)[-200:]
         save_state(current)
         if state is not current:
             state.clear()
@@ -14417,12 +15142,18 @@ def queue_busy_run(
             "raw_content": raw_content,
             "message_type": message_type,
             "created_at": time.time(),
-            "progress_message_id": str(run.get("progress_message_id") or ""),
         }
     )
-    entry["available_at"] = time.time() + 15
+    now = time.time()
+    entry["progress_message_id"] = str(run.get("progress_message_id") or "")
+    entry["available_at"] = now + 15
     entry["ready"] = True
-    entry["queue_reason"] = "desktop_connection_migration" if run.get("desktop_connection_migration") else "desktop_task_busy"
+    entry["queue_reason"] = "writer_conflict" if run.get("writer_conflict") else "desktop_task_busy"
+    if run.get("retry_unsubmitted"):
+        entry["queue_reason"] = "retry_unsubmitted"
+    elif run.get("writer_conflict") and codex_writer_locked(str(entry["task"]["id"])):
+        entry["available_at"] = now + 1
+        entry["writer_recheck_at"] = now + 120
     entry["is_current_task"] = run.get("is_current_task") is not False
     entry["max_concurrent_runs"] = MAX_CONCURRENT_RUNS
     with _state_lock:
@@ -14432,7 +15163,11 @@ def queue_busy_run(
             isinstance(item, dict) and item.get("queue_id") == entry.get("queue_id")
             for item in entries
         ):
-            if len(entries) >= MAX_PENDING_INPUTS:
+            if run["cancel_event"].is_set():
+                return False
+            if original and not claimed_inputs(state).pop(entry["queue_id"], None):
+                return False
+            if not original and len(entries) >= MAX_PENDING_INPUTS:
                 return False
             same_task_count = sum(
                 isinstance(item, dict)
@@ -14440,7 +15175,7 @@ def queue_busy_run(
                 == str(entry["task"]["id"])
                 for item in entries
             )
-            if same_task_count >= MAX_PENDING_INPUTS_PER_TASK:
+            if not original and same_task_count >= MAX_PENDING_INPUTS_PER_TASK:
                 return False
             entries.insert(0, entry)
             save_state(state)
@@ -14449,14 +15184,16 @@ def queue_busy_run(
             str(entry["task"]["id"]),
             str(entry["queue_id"]),
         )
-    message_id = str(entry.get("progress_message_id") or "")
-    if message_id:
-        patch_card(
-            message_id,
-            build_queued_card(entry, position),
-        )
-    update_current_status_card(str(run["user_id"]))
-    log("input queued reason=desktop-task-busy")
+    message_id = entry["progress_message_id"]
+    run["queue_unchanged"] = bool(
+        run.get("writer_conflict") and run.get("writer_retry")
+        and original.get("progress_message_id") == message_id
+    )
+    if message_id and not run["queue_unchanged"]:
+        patch_card(message_id, build_queued_card(entry, position))
+    elif not message_id:
+        queue_pending_queue_card(entry["queue_id"], entry["source_message_id"], "排队卡片尚未送达")
+    log(f"input queued reason={entry['queue_reason']}")
     return True
 
 
@@ -14466,6 +15203,9 @@ def message_run_started(run: dict[str, Any], status: str) -> None:
         str(run["task"]["id"]),
     )
     set_run_progress(run, status, "running", force=True)
+    if run.get("writer_retry"):
+        schedule_queued_card_refresh(str(run["task"]["id"]))
+        refresh_accepted_input_status(str(run["user_id"]))
 
 
 def process_message_run(
@@ -14480,6 +15220,8 @@ def process_message_run(
     task = run["task"]
     cancel_event: threading.Event = run["cancel_event"]
     try:
+        if cancel_event.is_set():
+            raise InterruptedError
         if run.get("queue_entry") is not None:
             current_task = task_by_id(str(task["id"]), str(run["user_id"]))
             if current_task is None:
@@ -14492,7 +15234,7 @@ def process_message_run(
             input_directory = Path(directory)
             input_images: list[str] = []
             input_files: list[dict[str, str]] = []
-            if image_keys or file_keys:
+            if (image_keys or file_keys) and not run.get("writer_retry"):
                 set_run_progress(run, "正在从飞书安全读取附件", force=True)
             for index, image_key in enumerate(image_keys, start=1):
                 if cancel_event.is_set():
@@ -14575,15 +15317,32 @@ def process_message_run(
         result = str(exc) or "附件处理失败。"
         rollout_images = []
     except Exception as exc:
+        if isinstance(exc, sqlite3.OperationalError) and run.get("queue_entry") and not run.get("turn_id"):
+            run["retry_unsubmitted"] = True
         log(f"Codex bridge run failed: {type(exc).__name__}: {exc}")
         success = False
         result = "桥接运行异常，详细原因已记录到 Mac 的桥接日志。"
         rollout_images = []
 
     try:
+        if run.get("desktop_queue"):
+            invalidate_cli_fallbacks(str(run["user_id"]), str(task["id"]))
+            status = (
+                "已进入原 Task 的 Codex 队列，等待执行。完成后会自动回复。"
+                if run["desktop_queue"] == "desktop_queued"
+                else "正在确认 Codex 是否收到消息。请勿重发，桥接会自动核对执行结果。"
+            )
+            if run.get("progress_message_id"):
+                patch_card(run["progress_message_id"], build_run_card({
+                    **run, "outcome": run["desktop_queue"], "status": status, "timeline": [],
+                }))
+            else:
+                reply_or_queue(message_id, task_status_prefix(task, status), "desktop-queue")
+            return
         if (
             not success
-            and "当前 task 正在运行" in result
+            and not run.get("turn_id") and not run.get("submission_uncertain")
+            and (run.get("retry_unsubmitted") or "当前 task 正在运行" in result)
             and queue_busy_run(
                 run,
                 prompt,
@@ -14594,6 +15353,13 @@ def process_message_run(
             )
         ):
             return
+        if run.get("queue_entry") and not run.get("turn_id"):
+            with _state_lock:
+                state = load_state()
+                if claimed_inputs(state).pop(run["queue_entry"]["queue_id"], None):
+                    save_state(state)
+            if run.get("queue_canceled"):
+                return
         stop_requested = cancel_event.is_set()
         stopped = stop_requested and run["cancel_confirmed"].is_set()
         waiting_for_choice = bool(run.get("fallback_id"))
@@ -14636,73 +15402,77 @@ def process_message_run(
         clean_result, files = prepare_result_files(clean_result, allowed_roots)
         if not success:
             run["detail"] = clean_result
-        if not waiting_for_choice:
-            record_task_exchange(
-                str(run["user_id"]),
-                str(task["id"]),
-                answer=clean_result,
-                completed_at=time.time(),
-            )
         user_id = str(run["user_id"])
-        followed_result = False
-        with result_delivery_lock(user_id):
-            if outcome in {"completed", "stopped", "failed"}:
-                followed_result = follow_result_task(user_id, task)
-                run["is_current_task"] = task_is_current(
+        with result_delivery_scope(user_id, task, str(run.get("chat_id") or "")) as allowed:
+            if allowed is False:
+                return
+            if not waiting_for_choice:
+                record_task_exchange(
                     user_id,
                     str(task["id"]),
+                    answer=clean_result,
+                    completed_at=time.time(),
                 )
-            set_run_progress(run, status, outcome, force=True)
-            prefix = task_status_prefix(
-                task,
-                label,
-                run["is_current_task"] is not False,
-            )
-            if outcome in {"desktop_unavailable", "failed", "stopped"} and run.get(
-                "progress_message_id"
-            ):
-                delivered = True
-            else:
-                delivered = reply_or_queue(
-                    message_id,
-                    prefix + clean_result,
-                    "desktop-unavailable" if waiting_for_choice else "final",
+            followed_result = False
+            with result_delivery_lock(user_id):
+                if outcome in {"completed", "stopped", "failed"}:
+                    followed_result = try_follow_result_task(user_id, task)
+                    run["is_current_task"] = task_is_current(
+                        user_id,
+                        str(task["id"]),
+                    )
+                set_run_progress(run, status, outcome, force=True)
+                prefix = task_status_prefix(
+                    task,
+                    label,
+                    run["is_current_task"] is not False,
                 )
-        if followed_result:
-            schedule_user_task_identity_refresh(
-                user_id,
-                "当前 Task 已跟随最新结果",
-                task,
+                if outcome in {"desktop_unavailable", "failed", "stopped"} and run.get(
+                    "progress_message_id"
+                ):
+                    delivered = True
+                else:
+                    delivered = reply_or_queue(
+                        message_id,
+                        prefix + clean_result,
+                        "desktop-unavailable" if waiting_for_choice else "final",
+                    )
+            if followed_result:
+                schedule_user_task_identity_refresh(
+                    user_id,
+                    "当前 Task 已跟随最新结果",
+                    task,
+                )
+            failed_images, failed_audio, failed_files = deliver_result_resources(
+                message_id,
+                images,
+                audio_files,
+                files,
+                notify_failures=True,
             )
-        failed_images, failed_audio, failed_files = deliver_result_resources(
-            message_id,
-            images,
-            audio_files,
-            files,
-            notify_failures=True,
-        )
-        if success:
-            delivery_status = (
-                "已完成，结果已返回飞书"
-                if delivered
-                and not failed_images
-                and not failed_audio
-                and not failed_files
-                else "已完成，部分结果等待自动补发"
-            )
-            set_run_progress(run, delivery_status, "completed", force=True)
+            if success:
+                delivery_status = (
+                    "已完成，结果已返回飞书"
+                    if delivered
+                    and not failed_images
+                    and not failed_audio
+                    and not failed_files
+                    else "已完成，部分结果等待自动补发"
+                )
+                set_run_progress(run, delivery_status, "completed", force=True)
     finally:
         task_id = str(run["task"]["id"])
-        if not run.get("submission_uncertain"):
+        if not run.get("submission_uncertain") and not run.get("desktop_queue"):
             remove_recoverable_run(str(run.get("turn_id") or ""))
         remove_active_run(str(run["run_id"]))
         if run.get("submission_uncertain") and _shared_codex_observer is not None:
             _shared_codex_observer.request_reconciliation()
         try:
-            update_current_status_card(
-                str(run["user_id"]),
-                task=run["task"],
-            )
+            if not run.get("queue_unchanged"):
+                user_id = str(run["user_id"])
+                with result_delivery_scope(user_id, run["task"], str(run.get("chat_id") or "")) as allowed:
+                    if allowed:
+                        update_current_status_card(user_id, task=run["task"])
         except Exception as exc:
             log(
                 "current status refresh failed after run: "
@@ -14857,9 +15627,13 @@ def _handle_message_event_once(event: dict[str, Any]) -> None:
         )
         return
 
-    with _state_lock:
-        state = load_state()
-        task = selected_task(user_id, state)
+    try:
+        with _state_lock:
+            state = load_state()
+            task = selected_task(user_id, state)
+    except sqlite3.OperationalError:
+        reply(message_id, "暂时无法读取当前 Task，本条消息未提交。请稍后重试。", "task-db-unavailable")
+        return
     if not task:
         reply(
             message_id,
@@ -14939,7 +15713,7 @@ def _handle_message_event_once(event: dict[str, Any]) -> None:
                 "task-queued",
             )
         log(f"input queued position={position} attachments={len(image_keys) + len(file_keys)}")
-        update_current_status_card(user_id)
+        refresh_accepted_input_status(user_id)
         start_next_queued_input(str(task["id"]))
         return
     start_claimed_run(run, content, image_keys, file_keys, raw_content, message_type)
@@ -14949,7 +15723,14 @@ def handle_message_event(event: dict[str, Any]) -> None:
     message_id = str(event.get("message_id") or "")
     if message_id:
         with _state_lock:
-            if processed_event_seen(load_state(), message_id):
+            state = load_state()
+            if processed_event_seen(state, message_id):
+                return
+            if any(
+                isinstance(item, dict) and item.get("source_message_id") == message_id
+                for item in [*pending_inputs(state), *claimed_inputs(state).values(), *recoverable_runs(state).values()]
+            ):
+                mark_processed(state, message_id)
                 return
     _handle_message_event_once(event)
     if message_id:
@@ -15154,8 +15935,11 @@ def _handle_card_event_once(event: dict[str, Any]) -> None:
                 patch_card(message_id, card)
             return
         if action in {"confirm_desktop_sync", "cancel_desktop_sync"}:
+            chat_id = result_chat_id(user_id, message_id, chat_id)
             with _state_lock:
                 state = load_state()
+                if action == "confirm_desktop_sync" and (not chat_id or not is_authorized_chat(state, user_id, chat_id)):
+                    return
                 if processed_event_seen(state, f"card:{event_id}"):
                     return
                 task = selected_task(user_id, state)
@@ -15172,8 +15956,8 @@ def _handle_card_event_once(event: dict[str, Any]) -> None:
                     patch_card(message_id, card)
                 log("card handled action=confirm_desktop_sync result=task-selector")
                 return
-            snapshot = latest_task_turn(str(task["id"]))
             if requested_task_id != str(task["id"]):
+                snapshot = latest_task_turn(str(task["id"]))
                 if message_id:
                     patch_card(
                         message_id,
@@ -15285,6 +16069,13 @@ def _handle_card_event_once(event: dict[str, Any]) -> None:
                 chat_id,
             )
             if entry is None:
+                return
+            if entry.get("already_submitted"):
+                reply(
+                    message_id,
+                    "消息已交给 Codex 或正在确认接收，无法再取消排队。请查看原 Task 的执行状态。",
+                    f"queue-submitted-{event_id}",
+                )
                 return
             progress_message_id = str(
                 message_id or entry.get("progress_message_id") or ""
@@ -15723,6 +16514,14 @@ def _handle_card_event_once(event: dict[str, Any]) -> None:
             if processed_event_seen(state, f"card:{event_id}"):
                 return
         if action == "stop_run":
+            original = run.get("queue_entry")
+            if original and not run.get("turn_id"):
+                entry = cancel_pending_input(original["queue_id"], user_id, chat_id)
+                if entry and not entry.get("already_submitted"):
+                    # Keep the Task slot until its worker has observed cancellation.
+                    if message_id:
+                        patch_card(message_id, build_queued_card(entry, 0, canceled=True))
+                    return
             cancel_event = run.get("cancel_event")
             if isinstance(cancel_event, threading.Event):
                 cancel_event.set()
@@ -16793,16 +17592,22 @@ def update_quiesce_volatile_idle(events: queue.Queue[dict[str, Any]]) -> bool:
         return _tracked_operations == 0
 
 
+def update_has_pending_work(state: dict[str, Any]) -> bool:
+    return bool(
+        pending_inputs(state) or state.get("claimed_inputs")
+        or state.get("pending_replies", []) or state.get("pending_task_creations", {})
+        or any(
+            isinstance(item, dict) and item.get("backend") == "desktop-queue"
+            for item in recoverable_runs(state).values()
+        )
+    )
+
+
 def update_quiesce_ready(events: queue.Queue[dict[str, Any]]) -> bool:
     if not update_quiesce_volatile_idle(events):
         return False
     with _state_lock:
-        state = load_state()
-        durable_idle = not (
-            pending_inputs(state)
-            or state.get("pending_replies", [])
-            or state.get("pending_task_creations", {})
-        )
+        durable_idle = not update_has_pending_work(load_state())
     with _promlight_work_condition:
         promlight_idle = not (
             _promlight_pending_statuses or _promlight_pending_lamps
@@ -16873,15 +17678,35 @@ def event_consumer_exit_code(consumers: list[subprocess.Popen[str]]) -> int | No
     return None
 
 
+def task_write_diagnostic(client: AppServerClient, state: dict[str, Any]) -> str:
+    """A working transport does not prove a Task can be resumed by this service."""
+    targets = set(state.get("selected", {}).values())
+    targets.update(
+        item.get("task", {}).get("id") for item in pending_inputs(state)
+        if isinstance(item, dict)
+    )
+    locked = {task for task in targets if task and codex_writer_locked(str(task))}
+    if locked:
+        try:
+            loaded = client.request("thread/loaded/list", {"limit": 100}, timeout=3)
+            if not loaded.get("nextCursor") and isinstance(loaded.get("data"), list):
+                if locked.difference(loaded["data"]):
+                    return "other_writer_detected"
+        except (OSError, RuntimeError):
+            pass
+    return "unverified"
+
+
 def diagnostic_report(*, check_desktop: bool = False) -> dict[str, Any]:
     try:
         config_permissions = CONFIG_PATH.stat().st_mode & 0o777 == 0o600
     except OSError:
         config_permissions = False
     try:
-        load_state()
+        state = load_state()
         state_file = True
     except RuntimeError:
+        state = {}
         state_file = False
     checks = {
         "config_file": CONFIG_PATH.is_file(),
@@ -16898,11 +17723,17 @@ def diagnostic_report(*, check_desktop: bool = False) -> dict[str, Any]:
     connection = None
     if desktop is not None:
         connection = {**desktop, "backend": "desktop"}
-        if not desktop["available"] and (HOME / ".codex/app-server-control/app-server-control.sock").exists():
+        if not desktop["available"] and shared_codex_socket_available():
             try:
-                with codex_app_server_client() as client:
+                with codex_app_server_client(shared_only=True) as client:
                     client.initialize(timeout=5)
-                connection = {"available": True, "reason": "", "backend": "shared-app-server"}
+                    access = task_write_diagnostic(client, state)
+                connection = {
+                    "available": True, "reason": "", "backend": "shared-app-server",
+                    "task_write_access": access,
+                }
+                if access == "other_writer_detected":
+                    connection["warning"] = "另一个 Codex 连接占用了部分 Task 的写入权限，相关消息会排队。"
             except (OSError, RuntimeError):
                 connection = {"available": False, "reason": "shared-service-unavailable", "backend": "shared-app-server"}
         checks["codex_connection"] = bool(connection["available"])
@@ -16996,12 +17827,7 @@ def maintenance_loop(events: queue.Queue[dict[str, Any]]) -> None:
         now = time.time()
         if _update_quiesce_requested.is_set():
             with _state_lock:
-                state = load_state()
-                pending_work = bool(
-                    pending_inputs(state)
-                    or state.get("pending_replies", [])
-                    or state.get("pending_task_creations", {})
-                )
+                pending_work = update_has_pending_work(load_state())
             if not pending_work:
                 _shutdown_event.wait(0.2)
                 continue
@@ -17018,9 +17844,15 @@ def maintenance_loop(events: queue.Queue[dict[str, Any]]) -> None:
                 next_pending_retry = now + 1
             if now >= next_input_retry:
                 try:
-                    start_pending_inputs(now)
+                    # The observer has stopped. An earlier ordinary submission
+                    # can block a local queue just like a desktop handoff.
+                    retry_recoverable_runs(now)
                 except Exception as exc:
-                    log(f"pending input loop failed: {type(exc).__name__}: {exc}")
+                    log(f"update recovery deferred error={type(exc).__name__}")
+                try:
+                    run_tracked_operation(start_pending_inputs, (now,), allow_quiescing_root=True)
+                except Exception as exc:
+                    log(f"update drain deferred error={type(exc).__name__}")
                 next_input_retry = now + 1
             tracked_operation_finished()
             _shutdown_event.wait(0.2)
@@ -17045,9 +17877,10 @@ def maintenance_loop(events: queue.Queue[dict[str, Any]]) -> None:
             except Exception as exc:
                 log(f"pending reply loop failed: {type(exc).__name__}: {exc}")
             next_pending_retry = now + 1
+        desktop_due = False
         if now >= next_input_retry:
             try:
-                start_pending_inputs(now)
+                desktop_due = start_pending_inputs(now)
             except Exception as exc:
                 log(f"pending input loop failed: {type(exc).__name__}: {exc}")
             next_input_retry = now + 1
@@ -17058,9 +17891,10 @@ def maintenance_loop(events: queue.Queue[dict[str, Any]]) -> None:
             except Exception as exc:
                 log(f"desktop sync loop failed: {type(exc).__name__}: {exc}")
             next_desktop_sync_retry = now + 1
-        if not shared_connected and now >= next_restart_recovery_retry:
+        if (desktop_due or not shared_connected) and now >= next_restart_recovery_retry:
             try:
-                retry_recoverable_runs(now)
+                # The independent Desktop writer does not emit events on our connection.
+                retry_recoverable_runs(now, desktop_queue_only=shared_connected)
             except Exception as exc:
                 log(f"restart recovery loop failed: {type(exc).__name__}: {exc}")
             next_restart_recovery_retry = now + 1
@@ -17264,6 +18098,7 @@ def main() -> int:
     signal.signal(signal.SIGINT, stop)
     signal.signal(signal.SIGUSR1, request_update_quiesce)
     events: queue.Queue[dict[str, Any]] = queue.Queue()
+    recover_unready_inputs()
     resuming_update_quiesce = runtime_update_request() is not None
     if resuming_update_quiesce:
         request_update_quiesce(0, None)

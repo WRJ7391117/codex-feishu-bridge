@@ -53,12 +53,19 @@ class ReplyReliabilityTests(unittest.TestCase):
     def tearDown(self):
         self.temporary.cleanup()
 
+    def result_scope(self):
+        task = {"id": "task-a", "project": "private"}
+        self.bridge.task_by_id = mock.Mock(return_value=task)
+        self.bridge.ALLOWED_CHAT_IDS = {"oc_test"}
+        return self.bridge.result_delivery_scope("ou_admin", task, "oc_test")
+
     def test_3mf_result_is_cached_and_retried_as_a_file(self):
         model = Path(self.temporary.name) / "model.3mf"
         model.write_bytes(b"model")
-        self.assertTrue(self.bridge.queue_pending_file(
-            "om_test", str(model), 1, "network", now=100
-        ))
+        with self.result_scope():
+            self.assertTrue(self.bridge.queue_pending_file(
+                "om_test", str(model), 1, "network", now=100
+            ))
         with mock.patch.object(self.bridge, "reply_file", return_value=True) as send:
             self.assertTrue(self.bridge.retry_pending_replies(now=1000))
         self.assertEqual(send.call_count, 1)
@@ -317,13 +324,14 @@ class ReplyReliabilityTests(unittest.TestCase):
         self.assertEqual(state["pending_inputs"], [{"queue_id": "queue-1"}])
 
     def test_due_reply_is_delivered_and_removed_with_recovery_notice(self):
-        self.bridge.queue_pending_reply(
-            "om_test",
-            "最终结果",
-            "final",
-            "飞书 API 网络连接失败",
-            now=100,
-        )
+        with self.result_scope():
+            self.bridge.queue_pending_reply(
+                "om_test",
+                "最终结果",
+                "final",
+                "飞书 API 网络连接失败",
+                now=100,
+            )
         calls = []
 
         def reply(message_id, text, kind):
@@ -339,13 +347,14 @@ class ReplyReliabilityTests(unittest.TestCase):
         self.assertIn("自动补发", calls[1][1])
 
     def test_failed_background_retry_updates_reason_and_schedule(self):
-        self.bridge.queue_pending_reply(
-            "om_test",
-            "最终结果",
-            "final",
-            "飞书 API 调用失败",
-            now=100,
-        )
+        with self.result_scope():
+            self.bridge.queue_pending_reply(
+                "om_test",
+                "最终结果",
+                "final",
+                "飞书 API 调用失败",
+                now=100,
+            )
 
         def fail(*args):
             self.bridge._last_reply_failure_reason = "飞书 API 请求超时"
@@ -379,13 +388,14 @@ class ReplyReliabilityTests(unittest.TestCase):
         self.assertEqual(self.bridge.load_state()["pending_replies"], [])
 
     def test_slow_pending_delivery_does_not_hold_global_state_lock(self):
-        self.bridge.queue_pending_reply(
-            "om_test",
-            "最终结果",
-            "final",
-            "飞书 API 网络连接失败",
-            now=100,
-        )
+        with self.result_scope():
+            self.bridge.queue_pending_reply(
+                "om_test",
+                "最终结果",
+                "final",
+                "飞书 API 网络连接失败",
+                now=100,
+            )
         entered = threading.Event()
         release = threading.Event()
 
@@ -569,6 +579,7 @@ class ReplyReliabilityTests(unittest.TestCase):
 
     def test_failed_current_task_menu_is_retried_and_reuses_recovered_card(self):
         task = {"id": "task-a", "title": "Home", "project": "deepori"}
+        self.bridge.task_by_id = mock.Mock(return_value=task)
         self.bridge.selected_task = mock.Mock(return_value=task)
         with mock.patch.object(self.bridge, "send_card", return_value=(False, None, None)):
             self.bridge.handle_menu_event({
@@ -665,15 +676,16 @@ class ReplyReliabilityTests(unittest.TestCase):
         source = Path(self.temporary.name) / "result.png"
         source.write_bytes(b"\x89PNG\r\n\x1a\nresult")
 
-        self.assertTrue(
-            self.bridge.queue_pending_image(
-                "om_source",
-                str(source),
-                1,
-                "飞书 API 网络连接失败",
-                now=100,
+        with self.result_scope():
+            self.assertTrue(
+                self.bridge.queue_pending_image(
+                    "om_source",
+                    str(source),
+                    1,
+                    "飞书 API 网络连接失败",
+                    now=100,
+                )
             )
-        )
         pending = self.bridge.load_state()["pending_replies"]
         spooled = Path(pending[0]["image"])
         self.assertEqual(pending[0]["operation"], "image_reply")
@@ -691,13 +703,14 @@ class ReplyReliabilityTests(unittest.TestCase):
     def test_failed_image_retry_keeps_spool_and_advances_backoff(self):
         source = Path(self.temporary.name) / "result.jpg"
         source.write_bytes(b"\xff\xd8\xffresult")
-        self.bridge.queue_pending_image(
-            "om_source",
-            str(source),
-            2,
-            "飞书 API 调用失败",
-            now=100,
-        )
+        with self.result_scope():
+            self.bridge.queue_pending_image(
+                "om_source",
+                str(source),
+                2,
+                "飞书 API 调用失败",
+                now=100,
+            )
         spooled = Path(self.bridge.load_state()["pending_replies"][0]["image"])
 
         def fail(*_args):
@@ -717,15 +730,16 @@ class ReplyReliabilityTests(unittest.TestCase):
         source = Path(self.temporary.name) / "result.pdf"
         source.write_bytes(b"pdf-result")
 
-        self.assertTrue(
-            self.bridge.queue_pending_file(
-                "om_source",
-                str(source),
-                1,
-                "飞书 API 网络连接失败",
-                now=100,
+        with self.result_scope():
+            self.assertTrue(
+                self.bridge.queue_pending_file(
+                    "om_source",
+                    str(source),
+                    1,
+                    "飞书 API 网络连接失败",
+                    now=100,
+                )
             )
-        )
         pending = self.bridge.load_state()["pending_replies"]
         spooled = Path(pending[0]["file"])
         self.assertEqual(pending[0]["operation"], "file_reply")

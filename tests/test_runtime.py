@@ -272,6 +272,45 @@ class RuntimeCompatibilityTests(unittest.TestCase):
 
         self.assertEqual(status, {"available": False, "reason": "ipc-initialize-failed"})
 
+    def test_diagnostics_distinguish_reachable_service_and_separate_writer(self):
+        b = self.bridge
+        b.HOME = b.STATE_PATH.parent
+        folder = b.HOME / ".codex/app-server-control"
+        folder.mkdir(parents=True)
+        (folder / "app-server-control.sock").touch()
+        b.save_state({"selected": {"ou_admin": "selected-task"}})
+        b.desktop_connection_status = mock.Mock(return_value={"available": False, "reason": "ipc-not-listening"})
+        b.codex_writer_locked = mock.Mock(return_value=True)
+        client = mock.MagicMock()
+        client.__enter__.return_value = client
+        b.codex_app_server_client = mock.Mock(return_value=client)
+        client.request.return_value = {"data": [], "nextCursor": None}
+        status = b.diagnostic_report(check_desktop=True)["codex_connection"]
+        self.assertTrue(status["available"])
+        self.assertEqual(status["task_write_access"], "other_writer_detected")
+        self.assertNotIn("selected-task", str(status))
+        client.request.return_value = {"data": ["selected-task"]}
+        status = b.diagnostic_report(check_desktop=True)["codex_connection"]
+        self.assertEqual(status["task_write_access"], "unverified")
+        client.request.side_effect = b.AppServerError("unavailable")
+        status = b.diagnostic_report(check_desktop=True)["codex_connection"]
+        self.assertTrue(status["available"])
+        self.assertEqual(status["task_write_access"], "unverified")
+        self.assertEqual({call.args[0] for call in client.request.call_args_list}, {"thread/loaded/list"})
+
+    def test_restart_releases_only_unsubmitted_queue_heads(self):
+        b = self.bridge
+        b.save_state({"pending_inputs": [
+            {"source_message_id": "om_first", "ready": False},
+            {"source_message_id": "om_later", "ready": True, "available_at": 200},
+        ]})
+        b.recover_unready_inputs()
+        state = b.load_state()
+        self.assertTrue(state["pending_inputs"][0]["ready"])
+        self.assertTrue(b.processed_event_seen(state, "om_first"))
+        self.assertTrue(b.processed_event_seen(state, "om_later"))
+        self.assertEqual(state["pending_inputs"][1]["available_at"], 200)
+
     def test_diagnostic_reports_disconnected_desktop_separately_from_local_setup(self):
         with mock.patch.object(
             self.bridge,

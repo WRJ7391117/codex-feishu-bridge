@@ -58,6 +58,7 @@ class SharedEventObserver:
         self._connection_lost = False
         self._state_stamp = self._stat_state()
         self._state_pending = False
+        self._next_check = 0
         self._reconcile_pending = False
         self._watch_writer: int | None = None
         self._watcher: threading.Thread | None = None
@@ -196,7 +197,7 @@ class SharedEventObserver:
 
     def _sync_targets(
         self, client: Any, subscribed: set[str], previous: Any,
-        failed_attempts: dict[str, float],
+        failed_attempts: dict[str, float], *, event_target: str = "",
     ) -> Any:
         try:
             desired = set(self._targets_callback())
@@ -204,10 +205,10 @@ class SharedEventObserver:
             _LOG.exception("Could not read shared Codex event targets")
             return previous
         with self._lock:
-            self._targets_ready = desired <= subscribed
-            if not self._targets_ready:
+            if not desired <= subscribed:
                 self._connected = False
         changed = desired != previous
+        checks = desired
         if changed:
             for task_id in failed_attempts.keys() - desired:
                 failed_attempts.pop(task_id)
@@ -219,7 +220,15 @@ class SharedEventObserver:
                     subscribed.remove(task_id)
                 except Exception:
                     _LOG.exception("Could not unsubscribe a shared Codex event target")
-        for task_id in sorted(desired):
+        elif event_target:
+            checks = desired & {event_target}
+        elif desired:
+            # Rotate checks across state writes to discover external activity
+            # without rereading every Task on each progress update.
+            checks = {sorted(desired)[self._next_check % len(desired)]}
+            self._next_check += 1
+            checks.update(failed_attempts.keys() - subscribed)
+        for task_id in sorted(checks):
             if self._stopping():
                 return desired
             if (
@@ -245,7 +254,9 @@ class SharedEventObserver:
                 failed_attempts[task_id] = time.monotonic()
                 _LOG.exception("Could not resume a shared Codex event target")
         with self._lock:
-            self._targets_ready = desired <= subscribed
+            self._targets_ready = desired <= subscribed and not failed_attempts
+            if not self._targets_ready:
+                self._connected = False
         return desired
 
     def _reconcile(self, client: Any) -> None:
@@ -301,18 +312,16 @@ class SharedEventObserver:
                         kind, source, frame = self._queue.get()
                         if kind == "stop":
                             break
-                        if kind == "state":
-                            with self._lock:
-                                self._state_pending = False
-                            previous_desired = desired
-                            previous_subscribed = set(subscribed)
-                            desired = self._sync_targets(client, subscribed, desired, failed_attempts)
-                            if desired != previous_desired or subscribed != previous_subscribed:
-                                self._reconcile(client)
-                        elif kind == "reconcile":
+                        if kind == "reconcile":
                             with self._lock:
                                 self._reconcile_pending = False
                             self._reconcile(client)
+                            continue
+                        terminal = False
+                        event_target = ""
+                        if kind == "state":
+                            with self._lock:
+                                self._state_pending = False
                         elif source is client:
                             if kind == "disconnect":
                                 break
@@ -320,9 +329,21 @@ class SharedEventObserver:
                                 self._event_callback(frame)
                             except Exception:
                                 _LOG.exception("Could not handle a shared Codex event")
-                            if frame.get("method") in ("turn/completed", "thread/compacted"):
-                                desired = self._sync_targets(client, subscribed, desired, failed_attempts)
-                                self._reconcile(client)
+                            method = frame.get("method")
+                            terminal = method in ("turn/completed", "thread/compacted")
+                            if not terminal and method != "thread/status/changed":
+                                continue
+                            params = frame.get("params")
+                            if isinstance(params, dict):
+                                event_target = str(params.get("threadId") or "")
+                        else:
+                            continue
+                        previous = desired, set(subscribed), self._targets_ready
+                        desired = self._sync_targets(
+                            client, subscribed, desired, failed_attempts, event_target=event_target,
+                        )
+                        if terminal or previous != (desired, subscribed, self._targets_ready):
+                            self._reconcile(client)
                 except Exception:
                     if not self._stopping():
                         _LOG.exception("Shared Codex event connection failed")
