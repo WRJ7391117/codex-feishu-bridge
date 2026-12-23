@@ -1,5 +1,22 @@
 # Release Notes
 
+## 1.11.26 (build 106)
+
+- Add an optional Desktop preference for each authorized Feishu user, off by default. On compatible shared services, plain text can open the original Task in an already running desktop app before the bridge tries to write. This may switch the conversation visible on the Mac.
+- Keep the normal background path if Desktop does not take over. Opening the Task carries no prompt. A confirmed writer conflict still uses the original queue and message ID.
+- Keep attachments, pending settings, Task selection, result handoff and subscriptions on their existing paths.
+
+## 1.11.25 (build 105)
+
+- Use the same project and Task dropdowns for switching and continuing a Desktop Task. Start with all permitted Tasks on the first page, with optional filters below.
+- Check each selection against the displayed project, page and current permissions. Preserve the confirmation step during refresh, paging and rapid repeated taps.
+- Remember the dropdowns on text replies to list and search commands when Feishu omits the field name.
+
+## 1.11.24 (build 104)
+
+- Show clickable Task titles under the selected project when continuing another Desktop Task. Each page holds up to eight titles, with optional filters below the list.
+- Start each handoff and project change with all permitted Tasks. Keep handoff confirmation after refresh, paging or favorites changes, and reject selections from stale lists.
+
 ## 1.11.23 (build 103)
 
 - Continue plain text on the original Task through the experimental Codex queue when another Desktop process holds the writer. Attachments and pending settings wait locally. A lost acknowledgement triggers reconciliation by message ID, without resubmission.

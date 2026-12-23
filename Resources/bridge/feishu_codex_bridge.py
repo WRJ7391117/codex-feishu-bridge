@@ -247,6 +247,7 @@ def allowed_users_config_valid() -> bool:
         if (
             not open_id.startswith("ou_")
             or open_id in seen
+            or not isinstance(item.get("desktop_first", False), bool)
             or not isinstance(projects, list)
             or not projects
             or any(not str(project).strip() for project in projects)
@@ -256,7 +257,19 @@ def allowed_users_config_valid() -> bool:
     return True
 
 
+def configured_desktop_first_users() -> set[str]:
+    users = CONFIG.get("allowed_users")
+    if not isinstance(users, list) or not allowed_users_config_valid():
+        return set()
+    return {
+        user["open_id"].strip()
+        for user in users
+        if user.get("desktop_first") is True
+    }
+
+
 ALLOWED_USERS = configured_allowed_users()
+DESKTOP_FIRST_USERS = configured_desktop_first_users()
 PRIMARY_ALLOWED_USER = next(iter(ALLOWED_USERS), "")
 ALLOWED_CHAT_IDS = {
     str(value).strip()
@@ -8102,6 +8115,7 @@ def build_task_card(
     recent_ids: list[str] | None = None,
     task_scope: str = "all",
     project_names: list[str] | None = None,
+    desktop_sync: bool = False,
 ) -> dict[str, Any]:
     favorites = favorite_ids or set()
     recent = recent_ids or []
@@ -8118,6 +8132,7 @@ def build_task_card(
     project_tasks = [
         task for task in tasks if task["project"] == active_project
     ]
+    project_total = len(project_tasks)
     if not archived and active_scope == "favorites":
         project_tasks = [task for task in project_tasks if task["id"] in favorites]
     elif not archived and active_scope == "recent":
@@ -8136,6 +8151,7 @@ def build_task_card(
     active_page = min(max(page, 0), page_count - 1)
     start = active_page * TASKS_PER_PAGE
     visible_tasks = project_tasks[start : start + TASKS_PER_PAGE]
+    task_view = {"page": active_page} if not archived else {}
     card_title = "恢复已归档 Task" if archived else "切换 Codex Task"
     header: dict[str, Any] = {
         "title": {
@@ -8190,10 +8206,12 @@ def build_task_card(
                 (
                     "**恢复已归档 Task**\n先选项目，再选 Task，最后点击“恢复这个 Task”。"
                     if archived
+                    else "**接续其他 Task**\n先选项目，再从第二个下拉框选择 Task，最后确认接续。"
+                    if desktop_sync
                     else (
                         "✅ **当前 Task 已切换**\n后续消息会持续发送到这个 Task。"
                         if selection_changed
-                        else "**切换 Codex Task**\n先选项目，再选 Task；当前 Task 会持续保留，直到你选择新的 Task。"
+                        else "**切换 Codex Task**\n先选项目，再从第二个下拉框选择 Task。选好后立即切换。"
                     )
                 )
                 + (f"\n当前搜索：`{card_markdown_escape(search_query[:80])}`" if query else "")
@@ -8227,7 +8245,11 @@ def build_task_card(
         "name": "archived_task_selector" if archived else "task_selector",
         "placeholder": {
             "tag": "plain_text",
-            "content": "选择一个已归档 Task" if archived else "切换到一个 Task",
+            "content": (
+                "选择一个已归档 Task" if archived
+                else "选择要接续的 Task" if desktop_sync
+                else "选择要切换的 Task"
+            ),
         },
         "options": [
             {
@@ -8241,10 +8263,21 @@ def build_task_card(
         ],
         "width": "fill",
     }
-    if selected and selected in visible_tasks:
+    if (archived or selection_changed) and selected and selected in visible_tasks:
         selector["initial_option"] = selected["id"]
     if projects:
         elements.append(project_selector)
+        if visible_tasks:
+            elements.append(selector)
+        else:
+            elements.append({
+                "tag": "markdown",
+                "content": (
+                    "没有匹配的 Task，请清除搜索或切换项目。" if query
+                    else "当前筛选没有匹配的 Task，请在下方选择“全部 Task”。" if active_scope != "all"
+                    else "当前项目没有可选的 Task，请切换项目。"
+                ),
+            })
         if not archived:
             elements.append(
                 {
@@ -8253,7 +8286,10 @@ def build_task_card(
                     "placeholder": {"tag": "plain_text", "content": "显示范围"},
                     "options": [
                         {
-                            "text": {"tag": "plain_text", "content": label},
+                            "text": {
+                                "tag": "plain_text",
+                                "content": f"筛选 · {label}",
+                            },
                             "value": value,
                         }
                         for value, label in (
@@ -8266,22 +8302,12 @@ def build_task_card(
                     "width": "fill",
                 }
             )
-        if visible_tasks:
-            elements.append(selector)
-        else:
-            elements.append(
-                {
-                    "tag": "markdown",
-                    "content": (
-                        "当前项目还没有收藏的 Task。"
-                        if active_scope == "favorites"
-                        else "当前项目还没有最近使用的 Task。"
-                        if active_scope == "recent"
-                        else "当前项目没有匹配的 Task。请清除搜索或切换项目。"
-                    ),
-                }
-            )
         page_label = f"第 {active_page + 1}/{page_count} 页 · {len(project_tasks)} 个 Task"
+        if not archived and active_scope != "all":
+            page_label = (
+                f"第 {active_page + 1}/{page_count} 页 · 已筛选 {len(project_tasks)}/{project_total} 个 Task"
+                " · 选“全部 Task”查看完整列表"
+            )
         elements.append({"tag": "markdown", "content": f"<font color='grey'>{page_label}</font>"})
         elements.append(
             {
@@ -8292,6 +8318,7 @@ def build_task_card(
                     {
                         "type": "callback",
                         "value": {
+                            **task_view,
                             "action": (
                                 "refresh_archived_tasks"
                                 if archived
@@ -8392,6 +8419,7 @@ def build_task_card(
                     {
                         "type": "callback",
                         "value": {
+                            **task_view,
                             "action": "toggle_task_favorite",
                             "task_id": str(selected["id"]),
                         },
@@ -9734,14 +9762,17 @@ def updated_task_card(
 
 def reply_task_card(
     message_id: str,
-    state_key: str,
+    user_id: str,
     state: dict[str, Any],
+    chat_id: str,
+    query: str = "",
 ) -> bool:
-    return reply_card(
-        message_id,
-        task_card_for_state(state_key, state),
-        "task-card",
-    )
+    card = task_card_for_state(user_id, state, query=query)
+    success, card_id = reply_card_message(message_id, card, "task-card")
+    if success and card_id:
+        with _state_lock:
+            remember_card_context(load_state(), user_id, card_id, card, chat_id=chat_id)
+    return success
 
 
 def send_task_card(
@@ -9783,7 +9814,9 @@ def card_context_type(card: dict[str, Any]) -> str:
 def card_selector_context(card: dict[str, Any]) -> dict[str, Any]:
     selectors: list[dict[str, Any]] = []
     for element in card.get("body", {}).get("elements", []):
-        if not isinstance(element, dict) or element.get("tag") != "select_static":
+        if not isinstance(element, dict):
+            continue
+        if element.get("tag") != "select_static":
             continue
         selectors.append(
             {
@@ -9951,6 +9984,9 @@ def remember_card_context(
         ),
         "selector_context": card_selector_context(card),
     }
+    if context_type == "tasks":
+        contexts[message_id]["task_query"] = state.get("task_queries", {}).get(user_id, "")
+        contexts[message_id]["task_page"] = state.get("task_pages", {}).get(user_id, 0)
     state["card_contexts"] = dict(list(contexts.items())[-100:])
     save_state(state)
 
@@ -10859,7 +10895,7 @@ def start_desktop_sync_switch(
     send_menu_card(
         user_id,
         state,
-        task_card_for_state(user_id, state),
+        task_card_for_state(user_id, state, desktop_sync=True),
         f"desktop-sync-switch-{event_id}",
         "desktop_sync_selection",
     )
@@ -11778,36 +11814,54 @@ def identity_refresh_loop() -> None:
             tracked_operation_finished()
 
 
+def valid_task_picker(context: dict[str, Any], chat_id: str) -> bool:
+    return context.get("type") in {"tasks", "desktop_sync_selection"} and (
+        not context.get("chat_id") or context["chat_id"] == chat_id
+    )
+
+
+def task_picker_scope(context: dict[str, Any]) -> str:
+    return next((
+        str(item.get("initial_option") or "all")
+        for item in context.get("selector_context", {}).get("selectors", [])
+        if item.get("name") == "task_scope_selector"
+    ), "all")
+
+
 def task_card_for_state(
     user_id: str,
     state: dict[str, Any],
+    *,
+    desktop_sync: bool = False,
+    project: str = "",
+    scope: str = "all",
+    page: int = 0,
+    query: str = "",
+    tasks: list[dict[str, str]] | None = None,
     selection_changed: bool = False,
-    selected_id_override: str | None = None,
 ) -> dict[str, Any]:
+    # A new picker starts unfiltered. Only actions on that card restore its view.
     with _state_lock:
-        tasks = recent_tasks(user_id)
-        selected = (
-            next(
-                (
-                    task
-                    for task in tasks
-                    if str(task.get("id") or "") == selected_id_override
-                ),
-                None,
-            )
-            if selected_id_override is not None
-            else selected_task(user_id, state)
-        )
-        state.setdefault("last_lists", {})[user_id] = [task["id"] for task in tasks]
-        project_filter = state.setdefault("last_projects", {}).get(user_id)
-        page = int(state.setdefault("task_pages", {}).get(user_id) or 0)
-        query = str(state.setdefault("task_queries", {}).get(user_id) or "")
-        favorites, recent, scope = task_preferences(state, user_id)
-        save_state(state)
+        if tasks is None:
+            tasks = recent_tasks(user_id)
+        selected_id = state.get("selected", {}).get(user_id)
+        if not desktop_sync:
+            if not selected_id:
+                selected = selected_task(user_id, state)
+                selected_id = selected["id"] if selected else None
+            state.setdefault("last_lists", {})[user_id] = [task["id"] for task in tasks]
+            state.setdefault("task_scopes", {})[user_id] = scope
+            state.setdefault("task_pages", {})[user_id] = page
+            if query:
+                state.setdefault("task_queries", {})[user_id] = query
+            else:
+                state.setdefault("task_queries", {}).pop(user_id, None)
+            save_state(state)
+        favorites, recent, _ = task_preferences(state, user_id)
         return build_task_card(
             tasks,
-            selected["id"] if selected else None,
-            str(project_filter) if project_filter else None,
+            selected_id,
+            project or state.get("last_projects", {}).get(user_id),
             page,
             query,
             selection_changed=selection_changed,
@@ -11815,6 +11869,7 @@ def task_card_for_state(
             recent_ids=recent,
             task_scope=scope,
             project_names=task_project_options(user_id, tasks),
+            desktop_sync=desktop_sync,
         )
 
 
@@ -13345,6 +13400,7 @@ def new_run(
     if queue_entry is not None:
         run["queue_entry"] = queue_entry
         run["writer_retry"] = queue_entry.get("queue_reason") == "writer_conflict"
+        run["desktop_activation_attempted"] = queue_entry.get("desktop_activation_attempted") is True
     return run
 
 
@@ -14495,7 +14551,18 @@ def frontmost_application_bundle_id() -> str:
     return bundle_id if re.fullmatch(r"[A-Za-z0-9.-]+", bundle_id) else ""
 
 
-def activate_desktop_task(thread_id: str) -> bool:
+def desktop_app_running() -> bool:
+    try:
+        result = subprocess.run(
+            ["/usr/bin/lsappinfo", "find", "bundleID=com.openai.codex"],
+            capture_output=True, text=True, timeout=1,
+        )
+        return result.returncode == 0 and result.stdout.strip().startswith("ASN:")
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def activate_desktop_task(thread_id: str, *, background_only: bool = False) -> bool:
     try:
         normalized_thread_id = str(uuid.UUID(thread_id))
     except ValueError:
@@ -14505,12 +14572,13 @@ def activate_desktop_task(thread_id: str) -> bool:
         log("desktop task activation failed reason=noncanonical-task-id")
         return False
 
-    previous_bundle_id = frontmost_application_bundle_id()
+    previous_bundle_id = "" if background_only else frontmost_application_bundle_id()
     try:
         opened = subprocess.run(
             [
                 "/usr/bin/open",
                 "-g",
+                *(["-b", "com.openai.codex"] if background_only else []),
                 f"codex://threads/{normalized_thread_id}",
             ],
             capture_output=True,
@@ -14524,6 +14592,8 @@ def activate_desktop_task(thread_id: str) -> bool:
         log("desktop task activation failed reason=open-command")
         return False
 
+    if background_only:
+        return True
     time.sleep(DESKTOP_TASK_ACTIVATION_SETTLE_SECONDS)
     if previous_bundle_id and previous_bundle_id != "com.openai.codex":
         try:
@@ -14762,6 +14832,33 @@ def enqueue_desktop_text(client: AppServerClient, run: dict[str, Any], prompt: s
     return True
 
 
+def prefer_desktop_writer(run: dict[str, Any], thread_id: str) -> None:
+    """Open only the original Task. Never include input in the deep link."""
+    user_id = run["user_id"]
+    if (
+        run.get("desktop_activation_attempted") or not run.get("source_message_id")
+        or run.get("use_cli_fallback") or run.get("writer_retry")
+        or run.get("attachment_count") or run["cancel_event"].is_set()
+    ):
+        return
+    with _state_lock:
+        if load_state().get("pending_task_settings", {}).get(thread_id):
+            return
+    if not authorized_user(user_id) or task_by_id(thread_id, user_id) is None:
+        raise RuntimeError("Task 已归档或不在当前授权范围。")
+    if codex_writer_locked(thread_id) or not desktop_app_running():
+        return
+    # Opening the Task never submits the message. Only the resume/queue
+    # protocol below may submit it, even if the open command times out.
+    run["desktop_activation_attempted"] = True
+    if activate_desktop_task(thread_id, background_only=True):
+        for delay in (0.1, 0.2, 0.4, 0.6, 0.8, 0.9):
+            if codex_writer_locked(thread_id) or run["cancel_event"].wait(delay):
+                break
+    if not authorized_user(user_id) or task_by_id(thread_id, user_id) is None:
+        raise RuntimeError("Task 已归档或不在当前授权范围。")
+
+
 def run_codex_via_app_server(
     thread_id: str,
     prompt: str,
@@ -14787,7 +14884,7 @@ def run_codex_via_app_server(
     images: list[str] = []
     try:
         with codex_app_server_client() as client:
-            client.initialize()
+            server = client.initialize()
             stage = "thread/read"
             stored = client.request(stage, {"threadId": thread_id, "includeTurns": False})
             thread = stored.get("thread", {})
@@ -14798,12 +14895,23 @@ def run_codex_via_app_server(
             compatible, message = cli_resume_preflight(None, task_version=str(thread.get("cliVersion") or ""))
             if not compatible:
                 return False, message, []
+            if (
+                run is not None and run.get("user_id") in DESKTOP_FIRST_USERS
+                and prompt.strip() and not input_images and not input_files
+                and client.shared_daemon and isinstance(server, dict)
+                and (version_tuple(str(server.get("userAgent") or "").partition(" ")[0]) or ()) >= (0, 171, 0)
+            ):
+                prefer_desktop_writer(run, thread_id)
+                if run["cancel_event"].is_set():
+                    run["cancel_confirmed"].set()
+                    return False, "已按你的要求停止运行。", []
             stage = "thread/resume"
             try:
                 resumed = client.request(stage, {"threadId": thread_id, "excludeTurns": True})
             except AppServerError as exc:
                 error = exc.server_error if isinstance(exc.server_error, dict) else {}
-                if "already has an active writer" not in str(error.get("message") or "").lower():
+                reason = str(error.get("message") or "").lower()
+                if not any(text in reason for text in ("already has an active writer", "already has a live local writer")):
                     raise
                 if run is not None:
                     if (
@@ -14989,7 +15097,8 @@ def run_codex(
             log(f"running status reply failed: {type(exc).__name__}: {exc}")
 
     if not use_cli_fallback:
-        activation_attempted = False
+        run = active_run_for_task(thread_id)
+        activation_attempted = bool(run and run.get("desktop_activation_attempted"))
         for attempt in range(len(DESKTOP_UNAVAILABLE_RETRY_DELAYS) + 1):
             desktop_status, desktop_result, desktop_images = run_codex_via_desktop(
                 thread_id,
@@ -15017,6 +15126,8 @@ def run_codex(
                 return False, "已按你的要求停止运行。", []
             if desktop_result == "no-client-found" and not activation_attempted:
                 activation_attempted = True
+                if run is not None and run["user_id"] in DESKTOP_FIRST_USERS:
+                    run["desktop_activation_attempted"] = True
                 if not activate_desktop_task(thread_id):
                     break
             log(
@@ -15148,6 +15259,8 @@ def queue_busy_run(
     entry["progress_message_id"] = str(run.get("progress_message_id") or "")
     entry["available_at"] = now + 15
     entry["ready"] = True
+    if run.get("desktop_activation_attempted"):
+        entry["desktop_activation_attempted"] = True
     entry["queue_reason"] = "writer_conflict" if run.get("writer_conflict") else "desktop_task_busy"
     if run.get("retry_unsubmitted"):
         entry["queue_reason"] = "retry_unsubmitted"
@@ -15580,7 +15693,7 @@ def _handle_message_event_once(event: dict[str, Any]) -> None:
         reply(message_id, help_text(), "help")
         return
     if not image_keys and not file_keys and content in {"对话", "任务", "/list", "list"}:
-        if not reply_task_card(message_id, user_id, state):
+        if not reply_task_card(message_id, user_id, state, chat_id):
             reply(message_id, show_tasks(user_id, state), "list-fallback")
         return
     if not image_keys and not file_keys and content in {"当前", "/current", "current"}:
@@ -15590,12 +15703,7 @@ def _handle_message_event_once(event: dict[str, Any]) -> None:
     search_match = re.fullmatch(r"(?:/)?(?:搜索|search)\s+(.+)", content, re.IGNORECASE)
     if not image_keys and not file_keys and search_match:
         query = " ".join(search_match.group(1).split())[:80]
-        with _state_lock:
-            state = load_state()
-            state.setdefault("task_queries", {})[user_id] = query
-            state.setdefault("task_pages", {})[user_id] = 0
-            save_state(state)
-        if not reply_task_card(message_id, user_id, state):
+        if not reply_task_card(message_id, user_id, state, chat_id, query):
             reply(message_id, "Task 搜索卡片发送失败，请稍后重试。", "search-fallback")
         return
     match = re.fullmatch(r"(?:/)?(?:选择|使用|use)\s+(.+)", content, re.IGNORECASE)
@@ -15753,8 +15861,11 @@ def _handle_card_event_once(event: dict[str, Any]) -> None:
     if action_tag == "select_static" and handle_promlight_selector_action(event):
         return
 
+    payload = action_payload(event)
+    sync_pick = payload.get("action") == "select_desktop_sync_task"
+    if sync_pick:
+        action_tag, action_name = "select_static", "task_selector"
     if action_tag == "button":
-        payload = action_payload(event)
         action = str(payload.get("action") or "")
         if not action and action_name == "remove_selected_task_subscriptions":
             action = action_name
@@ -15938,6 +16049,12 @@ def _handle_card_event_once(event: dict[str, Any]) -> None:
             chat_id = result_chat_id(user_id, message_id, chat_id)
             with _state_lock:
                 state = load_state()
+                if message_id in state.get("card_contexts", {}) and (
+                    not chat_id or card_context_for_event(state, user_id, message_id)
+                    not in {"desktop_sync", "desktop_sync_confirmation"}
+                ):
+                    log("card ignored reason=stale-desktop-confirmation")
+                    return
                 if action == "confirm_desktop_sync" and (not chat_id or not is_authorized_chat(state, user_id, chat_id)):
                     return
                 if processed_event_seen(state, f"card:{event_id}"):
@@ -15950,9 +16067,13 @@ def _handle_card_event_once(event: dict[str, Any]) -> None:
                 return
             requested_task_id = str(payload.get("task_id") or "")
             if task is None:
-                card = task_card_for_state(user_id, state)
+                card = task_card_for_state(user_id, state, desktop_sync=True)
                 if message_id:
-                    remember_card_context(state, user_id, message_id, card)
+                    with _state_lock:
+                        remember_card_context(
+                            load_state(), user_id, message_id, card,
+                            "desktop_sync_selection", chat_id=chat_id,
+                        )
                     patch_card(message_id, card)
                 log("card handled action=confirm_desktop_sync result=task-selector")
                 return
@@ -16144,25 +16265,29 @@ def _handle_card_event_once(event: dict[str, Any]) -> None:
                 state = load_state()
                 if processed_event_seen(state, f"card:{event_id}"):
                     return
+                context = card_context_details(state, user_id, message_id)
+                if message_id and not valid_task_picker(context, chat_id):
+                    return
                 task = selected_task(user_id, state)
-                context_type = card_context_for_event(state, user_id, message_id)
+                context_type = context.get("type")
                 requested_task_id = str(payload.get("task_id") or "")
                 current_changed = bool(
                     task is not None
                     and requested_task_id
                     and requested_task_id != str(task["id"])
                 )
-                if task is not None:
+                if task is not None and context_type != "desktop_sync_selection":
                     state.setdefault("last_projects", {})[user_id] = task["project"]
                     state.setdefault("task_pages", {})[user_id] = 0
                     state.setdefault("task_queries", {}).pop(user_id, None)
                     save_state(state)
             if task is None:
+                sync_selection = context_type == "desktop_sync_selection"
                 card = task_card_with_notice(
-                    task_card_for_state(user_id, state),
+                    task_card_for_state(user_id, state, desktop_sync=sync_selection),
                     "当前没有可保留的 Task，请先选择一个 Task",
                 )
-                context_type_override = ""
+                context_type_override = "desktop_sync_selection" if sync_selection else ""
             elif context_type == "desktop_sync_selection":
                 snapshot = latest_task_turn(str(task["id"]))
                 card = build_desktop_sync_confirmation_card(
@@ -16360,6 +16485,14 @@ def _handle_card_event_once(event: dict[str, Any]) -> None:
                 state = load_state()
                 if processed_event_seen(state, f"card:{event_id}"):
                     return
+                context = card_context_details(state, user_id, message_id)
+                picker_action = action in {"refresh_task_list", "task_page", "clear_task_search"} or (
+                    action == "toggle_task_favorite" and payload.get("return_to") != "status"
+                    and message_id in state.get("card_contexts", {})
+                )
+                if picker_action and message_id and not valid_task_picker(context, chat_id):
+                    log("card ignored reason=invalid-task-view")
+                    return
                 if action == "toggle_task_favorite":
                     task = selected_task(user_id, state)
                     requested_task_id = str(payload.get("task_id") or "")
@@ -16380,23 +16513,27 @@ def _handle_card_event_once(event: dict[str, Any]) -> None:
                             status_change = "已收藏当前 Task"
                         state.setdefault("favorite_task_ids", {})[user_id] = favorites
                         save_state(state)
-                        card = (
-                            current_status_card_for_user(user_id, task, status_change)
-                            if payload.get("return_to") == "status"
-                            else task_card_for_state(user_id, state)
-                        )
-                elif action == "refresh_task_list":
-                    card = task_card_for_state(user_id, state)
-                elif action == "refresh_archived_tasks":
-                    card = archived_task_card_for_state(user_id, state)
-                elif action == "task_page":
+                        if payload.get("return_to") == "status":
+                            card = current_status_card_for_user(user_id, task, status_change)
+                        else:
+                            action = "refresh_task_list"
+                if action in {"refresh_task_list", "task_page", "clear_task_search"}:
                     try:
                         page = max(0, int(payload.get("page") or 0))
                     except (TypeError, ValueError):
                         page = 0
-                    state.setdefault("task_pages", {})[user_id] = page
-                    save_state(state)
-                    card = task_card_for_state(user_id, state)
+                    sync_selection = context.get("type") == "desktop_sync_selection"
+                    context_type_override = "desktop_sync_selection" if sync_selection else ""
+                    card = task_card_for_state(
+                        user_id, state,
+                        desktop_sync=sync_selection,
+                        project=str(context.get("project") or ""),
+                        scope=task_picker_scope(context),
+                        page=page,
+                        query="" if action == "clear_task_search" else str(context.get("task_query") or ""),
+                    )
+                elif action == "refresh_archived_tasks":
+                    card = archived_task_card_for_state(user_id, state)
                 elif action == "archived_task_page":
                     try:
                         page = max(0, int(payload.get("page") or 0))
@@ -16405,17 +16542,10 @@ def _handle_card_event_once(event: dict[str, Any]) -> None:
                     state.setdefault("archived_task_pages", {})[user_id] = page
                     save_state(state)
                     card = archived_task_card_for_state(user_id, state)
-                elif action == "clear_task_search":
-                    state.setdefault("task_queries", {}).pop(user_id, None)
-                    state.setdefault("task_pages", {})[user_id] = 0
-                    save_state(state)
-                    card = task_card_for_state(user_id, state)
                 elif action == "show_task_selector":
-                    save_state(state)
                     card = task_card_for_state(user_id, state)
                 elif action == "show_desktop_sync_task_selector":
-                    save_state(state)
-                    card = task_card_for_state(user_id, state)
+                    card = task_card_for_state(user_id, state, desktop_sync=True)
                     context_type_override = "desktop_sync_selection"
                 elif action == "show_archived_tasks":
                     state.setdefault("archived_task_pages", {})[user_id] = 0
@@ -16455,6 +16585,7 @@ def _handle_card_event_once(event: dict[str, Any]) -> None:
                         message_id,
                         card,
                         context_type_override,
+                        chat_id=chat_id,
                     )
             if not ui_intent_is_current(event):
                 log(f"card intent skipped action={action} reason=superseded")
@@ -16541,7 +16672,7 @@ def _handle_card_event_once(event: dict[str, Any]) -> None:
             )
         return
 
-    selected_value = str(event.get("option") or "")
+    selected_value = str((payload.get("task_id") if sync_pick else event.get("option")) or "")
     try:
         original_card = json.loads(str(event.get("card_content") or ""))
     except json.JSONDecodeError:
@@ -16852,146 +16983,127 @@ def _handle_card_event_once(event: dict[str, Any]) -> None:
             patch_card(message_id, card)
         return
 
+    if action_tag != "select_static" or not selected_value:
+        log("card ignored reason=unsupported-or-empty-selector")
+        return
+    picker_names = {"project_selector", "task_selector", "task_scope_selector"}
     tasks = recent_tasks(user_id)
-    recognized_card = any(
-        isinstance(element, dict)
-        and element.get("tag") == "select_static"
-        and element.get("name")
-        in {"project_selector", "task_selector", "task_scope_selector"}
-        for element in elements
-    ) or context_type in {"tasks", "desktop_sync_selection"}
-    if action_tag != "select_static":
-        log(
-            "card ignored reason=unsupported-action "
-            f"tag={action_tag or 'missing'} name={action_name or 'missing'}"
-        )
-        return
-    if not selected_value:
-        log(
-            "card ignored reason=missing-option "
-            f"name={action_name or 'missing'} card_recognized={recognized_card}"
-        )
-        return
-    if action_name not in {"project_selector", "task_selector", "task_scope_selector"}:
-        projects = set(task_project_options(user_id, tasks))
-        task_ids = {task["id"] for task in tasks}
-        if recognized_card and selected_value in projects:
-            action_name = "project_selector"
-        elif recognized_card and selected_value in task_ids:
-            action_name = "task_selector"
-        elif recognized_card and selected_value in {"all", "recent", "favorites"}:
-            action_name = "task_scope_selector"
-        else:
-            log(
-                "card ignored reason=unknown-selector "
-                f"name={action_name or 'missing'} card_recognized={recognized_card}"
-            )
-            return
-        log(f"card selector inferred name={action_name}")
     stale_selection = False
-    missing_task_selection = False
     with _state_lock:
         state = load_state()
-        context_type_override = (
-            "desktop_sync_selection"
-            if context_type == "desktop_sync_selection"
-            else ""
-        )
-        if chat_id and not is_authorized_chat(state, user_id, chat_id):
-            if not recognized_card:
-                log("card ignored reason=unrecognized-chat-and-card")
+        context = card_context_details(state, user_id, message_id)
+        sync_selection = context.get("type") == "desktop_sync_selection"
+        if message_id and not valid_task_picker(context, chat_id):
+            log("card ignored reason=invalid-task-view")
+            return
+        selectors = context.get("selector_context", {}).get("selectors")
+        if sync_pick and (
+            not sync_selection or not selectors
+            or (chat_id and not is_authorized_chat(state, user_id, chat_id))
+        ):
+            log("card ignored reason=invalid-sync-task-context")
+            return
+        if selectors is None and isinstance(original_card, dict):
+            selectors = card_selector_context(original_card)["selectors"]
+        if not context and not any(item["name"] in picker_names for item in selectors or []):
+            log("card ignored reason=unrecognized-task-card")
+            return
+        if action_name not in picker_names:
+            # Feishu can omit the field name and send only the chosen option.
+            matches = [
+                item["name"] for item in selectors or []
+                if item["name"] in picker_names and selected_value in item.get("options", [])
+            ]
+            if len(matches) == 1:
+                action_name = matches[0]
+            elif not matches and any(task["id"] == selected_value for task in tasks):
+                action_name = "task_selector"  # A click from the previous page.
+            else:
+                log("card ignored reason=ambiguous-or-unknown-task-option")
                 return
-            authorize_chat(state, user_id, chat_id)
+            log(f"card selector inferred name={action_name}")
         if processed_event_seen(state, f"card:{event_id}"):
             return
+        if chat_id and not is_authorized_chat(state, user_id, chat_id):
+            authorize_chat(state, user_id, chat_id)
+        context_type_override = "desktop_sync_selection" if sync_selection else ""
+        source_project = card_active_project(original_card)
+        project = str(context.get("project") or source_project)
+        query = str(context.get("task_query") or "")
         if action_name == "task_scope_selector":
             if selected_value not in {"all", "recent", "favorites"}:
                 log("card ignored reason=unknown-task-scope")
                 return
-            state.setdefault("task_scopes", {})[user_id] = selected_value
-            state.setdefault("task_pages", {})[user_id] = 0
-            selected = selected_task(user_id, state)
-            save_state(state)
-            card = task_card_for_state(user_id, state)
+            card = task_card_for_state(
+                user_id, state, desktop_sync=sync_selection, project=project,
+                scope=selected_value, query=query, tasks=tasks,
+            )
         elif action_name == "project_selector":
-            projects = set(task_project_options(user_id, tasks))
-            if selected_value not in projects:
-                log("card ignored reason=unknown-project")
-                return
-            state.setdefault("last_projects", {})[user_id] = selected_value
-            state.setdefault("task_pages", {})[user_id] = 0
-            state.setdefault("task_queries", {}).pop(user_id, None)
-            selected = selected_task(user_id, state)
-            save_state(state)
-            card = task_card_for_state(user_id, state)
+            if selected_value not in task_project_options(user_id, tasks):
+                card = task_card_with_notice(
+                    task_card_for_state(user_id, state, desktop_sync=sync_selection, tasks=tasks),
+                    "项目已不可用，列表已刷新，请重新选择",
+                )
+            else:
+                if not sync_selection:
+                    state.setdefault("last_projects", {})[user_id] = selected_value
+                card = task_card_for_state(
+                    user_id, state, desktop_sync=sync_selection, project=selected_value, tasks=tasks,
+                )
         else:
             selected = next((task for task in tasks if task["id"] == selected_value), None)
-            if selected is None:
-                missing_task_selection = True
+            project_changed = project and (
+                (selected and selected["project"] != project)
+                or (source_project and source_project != project)
+            )
+            hidden_option = selectors is not None and not any(
+                item.get("name") == "task_selector" and selected_value in item.get("options", [])
+                for item in selectors
+            )
+            if selected is None or project_changed or hidden_option:
+                stale_selection = True
+                card = task_card_with_notice(
+                    task_card_for_state(
+                        user_id, state, desktop_sync=sync_selection, project=project, tasks=tasks,
+                    ),
+                    "项目已经切换，Task 列表已刷新，请在新列表中重新选择"
+                    if project_changed else "Task 列表已变化，已显示全部可访问的 Task，请重新选择",
+                )
             else:
-                latest_project = str(
-                    state.setdefault("last_projects", {}).get(user_id) or ""
-                )
-                source_project = (
-                    card_active_project(original_card)
-                    or str(context_details.get("project") or "")
-                )
-                if (
-                    latest_project
-                    and (
-                        str(selected["project"]) != latest_project
-                        or (source_project and source_project != latest_project)
-                    )
-                ):
-                    card = task_card_with_notice(
-                        task_card_for_state(user_id, state),
-                        "项目已经切换，Task 列表已刷新，请在新列表中重新选择",
-                    )
-                    stale_selection = True
-                else:
-                    state.setdefault("selected", {})[user_id] = selected["id"]
-                    state.setdefault("last_projects", {})[user_id] = selected["project"]
-                    remember_recent_task(state, user_id, str(selected["id"]))
+                state.setdefault("selected", {})[user_id] = selected["id"]
+                state.setdefault("last_projects", {})[user_id] = selected["project"]
+                remember_recent_task(state, user_id, str(selected["id"]))
+                if sync_selection:
                     save_state(state)
-                    if context_type == "desktop_sync_selection":
-                        snapshot = latest_task_turn(str(selected["id"]))
-                        card = build_desktop_sync_confirmation_card(
-                            selected,
-                            str(snapshot.get("status") or "none"),
-                            selected_from_list=True,
-                        )
-                        context_type_override = "desktop_sync_confirmation"
-                    else:
-                        card = task_card_for_state(
-                            user_id,
-                            state,
-                            selection_changed=True,
-                            selected_id_override=str(selected["id"]),
-                        )
+                    snapshot = latest_task_turn(str(selected["id"]))
+                    card = build_desktop_sync_confirmation_card(
+                        selected,
+                        str(snapshot.get("status") or "none"),
+                        selected_from_list=True,
+                    )
+                    context_type_override = "desktop_sync_confirmation"
+                else:
+                    card = task_card_for_state(
+                        user_id, state, project=selected["project"], selection_changed=True,
+                        page=int(context.get("task_page") or 0), scope=task_picker_scope(context),
+                        query=query, tasks=tasks,
+                    )
         if message_id:
-            if not missing_task_selection:
-                remember_card_context(
-                    state,
-                    user_id,
-                    message_id,
-                    card,
-                    context_type_override,
-                )
-    if missing_task_selection:
-        if message_id:
-            reply(message_id, "该 Task 已归档或删除，请重新选择。", f"stale-{event_id}")
-        return
-    visible_count = (
-        len([task for task in tasks if task["project"] == selected_value])
-        if action_name == "project_selector"
-        else len(tasks)
-    )
+            remember_card_context(
+                state, user_id, message_id, card, context_type_override, chat_id=chat_id,
+            )
+    visible_count = next((
+        len(selector["options"]) for selector in card_selector_context(card)["selectors"]
+        if selector["name"] == "task_selector"
+    ), 0)
     log(
         f"card selection saved name={action_name} "
         f"visible_tasks={visible_count} stale={str(stale_selection).lower()} "
         f"update_token={bool(event.get('token'))}"
     )
-    if not ui_intent_is_current(event):
+    # A late tap is ignored once the picker has become a confirmation card.
+    # Deliver that confirmation even if the second tap arrived while reading the turn.
+    if context_type_override != "desktop_sync_confirmation" and not ui_intent_is_current(event):
         log(f"card intent skipped action={action_name} reason=superseded")
         return
     token = str(event.get("token") or "")
@@ -17775,7 +17887,7 @@ def self_test() -> int:
         for element in card["body"]["elements"]
         if isinstance(element, dict) and element.get("tag") == "select_static"
     }
-    assert selectors["task_selector"]["initial_option"] == tasks[0]["id"]
+    assert "initial_option" not in selectors["task_selector"]
     assert [
         option["text"]["content"]
         for option in selectors["task_selector"]["options"]
@@ -17783,11 +17895,11 @@ def self_test() -> int:
         task_selector_option_text(task)
         for task in tasks
         if task["project"] == tasks[0]["project"]
-    ]
+    ][:TASKS_PER_PAGE]
     assert card["header"]["title"]["content"] == task_title_text(tasks[0])
     assert card["header"]["subtitle"]["content"] == task_project_text(tasks[0])
     assert card["header"]["text_tag_list"][0]["text"]["content"] == "当前 Task"
-    updated = updated_task_card(json.dumps(card), tasks[-1], tasks)
+    updated = updated_task_card(json.dumps(card), tasks[0], tasks)
     assert updated is not None
     assert updated["header"]["template"] == "green"
     updated_selector = next(
@@ -17795,7 +17907,7 @@ def self_test() -> int:
         for element in updated["body"]["elements"]
         if isinstance(element, dict) and element.get("name") == "task_selector"
     )
-    assert updated_selector["initial_option"] == tasks[-1]["id"]
+    assert updated_selector["initial_option"] == tasks[0]["id"]
 
     test_user = "ou_project_filter_self_test"
     project = tasks[0]["project"]

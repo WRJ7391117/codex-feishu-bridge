@@ -598,6 +598,15 @@ struct BotSetupFlowTestRunner {
         self.assertIn("从 Codex 左侧栏选择", configuration)
         self.assertIn("全部项目仍需手动输入 *", configuration)
 
+    def test_desktop_first_is_an_explicit_per_user_preference(self):
+        config = json.loads(CONFIG_EXAMPLE.read_text(encoding="utf-8"))
+        self.assertIs(config["allowed_users"][0]["desktop_first"], False)
+        self.assertIn('Toggle("桌面优先", isOn: $user.desktopFirst)', self.source)
+        self.assertIn('user["desktop_first"] as? NSNumber', self.source)
+        self.assertIn('"desktop_first": user.desktopFirst', self.source)
+        self.assertIn('desktopFirstChanged && !bridge.isUpdateInstallationSafe()', self.source)
+        self.assertIn('user.desktopFirst = false', self.source)
+
     def test_example_config_uses_minimum_project_access_and_all_menu_keys(self):
         config = json.loads(CONFIG_EXAMPLE.read_text(encoding="utf-8"))
         self.assertEqual(config["allowed_users"][0]["allowed_projects"], [])

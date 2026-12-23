@@ -5,7 +5,8 @@
     {
       "open_id": "",
       "name": "管理员",
-      "allowed_projects": []
+      "allowed_projects": [],
+      "desktop_first": false
     }
   ],
   "allowed_chat_ids": [],

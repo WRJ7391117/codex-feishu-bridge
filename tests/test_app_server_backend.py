@@ -186,6 +186,174 @@ class AppServerBackendTests(unittest.TestCase):
         self.client.request.assert_called_once_with("turn/interrupt", {"threadId": "task-original", "turnId": "turn-1"}, timeout=10)
         self.client.close.assert_not_called()
 
+    def prepare_desktop_first(self):
+        b = self.bridge
+        run = self.registered_run()
+        b.DESKTOP_FIRST_USERS = {"ou_admin"}
+        b.task_by_id = mock.Mock(return_value=run["task"])
+        b.desktop_app_running = mock.Mock(return_value=True)
+        b.activate_desktop_task = mock.Mock(return_value=True)
+        b.codex_writer_locked = mock.Mock(side_effect=[False, True])
+        self.client.shared_daemon = True
+        self.client.initialize.return_value = {"userAgent": "bridge/0.171.0-alpha.13.2 (Mac OS)"}
+        return run
+
+    def test_desktop_first_opens_once_and_queues_only_after_writer_refusal(self):
+        b = self.bridge
+        run = self.prepare_desktop_first()
+
+        def request(method, params=None, **kwargs):
+            if method == "thread/resume":
+                b.activate_desktop_task.assert_called_once_with("task-original", background_only=True)
+                raise b.AppServerError("refused", request_sent=True, server_error={
+                    "code": -32600, "message": "thread already has a live local writer",
+                })
+            if method == "thread/queue/add":
+                self.assertEqual(params["threadId"], "task-original")
+                self.assertEqual(params["clientUserMessageId"], b.feishu_client_message_id(run))
+                return {"queuedSubmission": {"id": "q", **params}}
+            return self.request(method, params, **kwargs)
+        self.client.request.side_effect = request
+        b.run_codex_via_app_server("task-original", "hello")
+        self.assertEqual(run.get("desktop_queue"), "desktop_queued")
+        self.assertEqual([c.args[0] for c in self.client.request.call_args_list],
+                         ["thread/read", "thread/resume", "thread/queue/add"])
+
+    def test_desktop_first_ignores_other_users_attachments_overrides_and_existing_writers(self):
+        b = self.bridge
+        for case in ("off", "other", "images", "files", "attachments", "settings", "fallback",
+                     "writer", "quit", "old_server", "unknown_server", "private_process", "retry"):
+            with self.subTest(case=case):
+                b._active_runs.clear()
+                b.save_state({})
+                run = self.prepare_desktop_first()
+                kwargs = {}
+                if case == "off":
+                    b.DESKTOP_FIRST_USERS.clear()
+                elif case == "other":
+                    b.DESKTOP_FIRST_USERS = {"ou_other"}
+                elif case == "images":
+                    kwargs["input_images"] = ["/tmp/test.png"]
+                elif case == "files":
+                    kwargs["input_files"] = [{"kind": "file", "path": "/tmp/a.txt", "label": "a"}]
+                elif case == "attachments":
+                    run["attachment_count"] = 1
+                elif case == "settings":
+                    b.save_state({"pending_task_settings": {"task-original": {"effort": "high"}}})
+                elif case == "fallback":
+                    run["use_cli_fallback"] = True
+                elif case == "writer":
+                    b.codex_writer_locked.side_effect = [True]
+                elif case == "quit":
+                    b.desktop_app_running.return_value = False
+                elif case == "old_server":
+                    self.client.initialize.return_value = {"userAgent": "bridge/0.130.0"}
+                elif case == "unknown_server":
+                    self.client.initialize.return_value = {"userAgent": "bridge/unknown (Mac OS 26.7.3)"}
+                elif case == "private_process":
+                    self.client.shared_daemon = False
+                elif case == "retry":
+                    run["writer_retry"] = True
+                self.client.next_event.side_effect = [self.terminal()]
+                self.assertTrue(b.run_codex_via_app_server("task-original", "hello", **kwargs)[0])
+                b.activate_desktop_task.assert_not_called()
+
+    def test_desktop_first_falls_back_once_if_open_fails_or_no_writer_appears(self):
+        b = self.bridge
+        for opened in (False, True):
+            with self.subTest(opened=opened):
+                b._active_runs.clear()
+                run = self.prepare_desktop_first()
+                b.codex_writer_locked.side_effect = None
+                b.codex_writer_locked.return_value = False
+                b.activate_desktop_task.return_value = opened
+                self.client.request.reset_mock()
+                self.client.next_event.side_effect = [self.terminal()]
+                with mock.patch.object(run["cancel_event"], "wait", return_value=False):
+                    self.assertTrue(b.run_codex_via_app_server("task-original", "hello")[0])
+                b.activate_desktop_task.assert_called_once()
+                self.assertEqual([c.args[0] for c in self.client.request.call_args_list],
+                                 ["thread/read", "thread/resume", "turn/start"])
+
+    def test_desktop_first_stops_if_canceled_or_task_access_revoked(self):
+        b = self.bridge
+        for case in ("archived", "revoked", "revoked_on_timeout", "cancel"):
+            with self.subTest(case=case):
+                b._active_runs.clear()
+                run = self.prepare_desktop_first()
+                self.client.request.reset_mock()
+                if case == "archived":
+                    b.task_by_id.return_value = None
+                elif case in {"revoked", "revoked_on_timeout"}:
+                    b.activate_desktop_task.return_value = case == "revoked"
+                    b.task_by_id.side_effect = [run["task"], None]
+                else:
+                    def cancel(*args, **kwargs):
+                        run["cancel_event"].set()
+                        return True
+                    b.activate_desktop_task.side_effect = cancel
+                self.assertFalse(b.run_codex_via_app_server("task-original", "hello")[0])
+                self.assertEqual([c.args[0] for c in self.client.request.call_args_list], ["thread/read"])
+                if case == "archived":
+                    b.activate_desktop_task.assert_not_called()
+                else:
+                    b.activate_desktop_task.assert_called_once()
+
+    def test_desktop_first_retry_does_not_open_the_window_twice(self):
+        b = self.bridge
+        run = self.prepare_desktop_first()
+        b.patch_card = mock.Mock()
+        b.run_codex_via_desktop = mock.Mock(side_effect=[
+            ("unavailable", "no-client-found", []), ("unavailable", "ipc-not-listening", []),
+        ])
+        self.client.request.side_effect = [
+            self.request("thread/read"),
+            b.AppServerError("busy", request_sent=True, server_error={"message": "thread is busy"}),
+        ]
+        with mock.patch.object(b.time, "sleep"):
+            self.assertFalse(b.run_codex("task-original", "hello")[0])
+        b.activate_desktop_task.assert_called_once_with("task-original")
+        self.assertTrue(b.queue_busy_run(run, "hello", [], [], "hello", "text"))
+        queued = b.load_state()["pending_inputs"][0]
+        b.save_state({"claimed_inputs": {queued["queue_id"]: queued}})
+        retry = b.new_run(run["user_id"], run["chat_id"], run["source_message_id"], run["task"],
+                          [], [], queue_entry=queued)
+        b._active_runs.clear()
+        b._active_runs[retry["run_id"]] = retry
+        self.client.request.side_effect = self.request
+        self.assertTrue(b.run_codex_via_app_server("task-original", "hello")[0])
+        b.activate_desktop_task.assert_called_once()
+
+    def test_desktop_first_only_opens_task_url_in_running_desktop(self):
+        b = self.bridge
+        task = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+        with mock.patch.object(b.subprocess, "run") as command:
+            command.return_value = mock.Mock(returncode=0, stdout="\n")
+            self.assertFalse(b.desktop_app_running())
+            command.return_value.stdout = "ASN:0x0-0x1-ChatGPT:"
+            self.assertTrue(b.desktop_app_running())
+            self.assertFalse(b.activate_desktop_task(task + "?prompt=text", background_only=True))
+            self.assertTrue(b.activate_desktop_task(task, background_only=True))
+            self.assertEqual([call.args[0] for call in command.call_args_list], [
+                ["/usr/bin/lsappinfo", "find", "bundleID=com.openai.codex"],
+                ["/usr/bin/lsappinfo", "find", "bundleID=com.openai.codex"],
+                ["/usr/bin/open", "-g", "-b", "com.openai.codex", "codex://threads/" + task],
+            ])
+
+    def test_desktop_first_requires_explicit_boolean_per_authorized_user(self):
+        b = self.bridge
+        self.assertEqual(b.DESKTOP_FIRST_USERS, set())
+        users = [{"open_id": "ou_admin", "allowed_projects": ["*"], "desktop_first": True},
+                 {"open_id": "ou_other", "allowed_projects": ["*"]}]
+        b.CONFIG = {"allowed_users": users}
+        self.assertEqual(b.configured_desktop_first_users(), {"ou_admin"})
+        for bad in (1, "true", None):
+            users[0]["desktop_first"] = bad
+            self.assertFalse(b.allowed_users_config_valid())
+            self.assertEqual(b.configured_desktop_first_users(), set())
+        b.CONFIG = {"allowed_sender_id": "ou_admin"}
+        self.assertEqual(b.configured_desktop_first_users(), set())
+
     def desktop_queue_run(self, *, error=None):
         b = self.bridge
         b.save_state({"authorized_chats": {"ou_admin": ["oc_test"]}})

@@ -229,6 +229,7 @@ def validate_config(payload) -> None:
                 "name" in user
                 and not isinstance(user.get("name"), str)
             )
+            or not isinstance(user.get("desktop_first", False), bool)
             or not isinstance(user.get("allowed_projects"), list)
             or any(
                 not isinstance(project, str)

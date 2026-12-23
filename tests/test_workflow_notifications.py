@@ -1228,6 +1228,10 @@ class InstallerSafetyTests(unittest.TestCase):
                 self._installer_fixture(Path(directory))
             )
             original = json.loads(config_path.read_text(encoding="utf-8"))
+            original["allowed_users"] = [
+                {"open_id": "ou_test", "allowed_projects": ["Bridge"], "desktop_first": True},
+                {"open_id": "ou_other", "allowed_projects": ["Other"]},
+            ]
             original["task_menu_event_key"] = "custom_select_task"
             original["preserved_setting"] = {"enabled": True}
             original["workflow_notifications"] = {
@@ -2956,12 +2960,12 @@ class ReleaseVersionTests(unittest.TestCase):
     def test_release_version_and_build_are_unique(self):
         with (ROOT / "Resources/Info.plist").open("rb") as handle:
             info = plistlib.load(handle)
-        self.assertEqual(info["CFBundleShortVersionString"], "1.11.23")
-        self.assertEqual(info["CFBundleVersion"], "103")
+        self.assertEqual(info["CFBundleShortVersionString"], "1.11.26")
+        self.assertEqual(info["CFBundleVersion"], "106")
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
         release_notes = (ROOT / "RELEASE_NOTES.md").read_text(encoding="utf-8")
-        self.assertIn("1.11.23 (build 103)", readme)
-        self.assertIn("1.11.23 (build 103", release_notes)
+        self.assertIn("1.11.26 (build 106)", readme)
+        self.assertIn("1.11.26 (build 106", release_notes)
 
 
 class AppPromLightHomeTests(unittest.TestCase):

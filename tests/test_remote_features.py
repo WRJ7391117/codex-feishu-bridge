@@ -2225,6 +2225,308 @@ class RemoteFeatureTests(unittest.TestCase):
             "desktop_sync_selection",
         )
 
+    def open_sync_list(self, state, tasks, *, from_button=False, menu="sync_desktop_switch"):
+        self.bridge.save_state(state)
+        self.bridge.recent_tasks = lambda user_id: tasks
+        self.bridge.task_by_id = lambda task_id, user_id: next(
+            (task for task in tasks if task["id"] == task_id), None
+        )
+        self.bridge.latest_task_turn = mock.Mock(return_value={"status": "completed"})
+        self.bridge.update_card = mock.Mock(return_value=True)
+        if from_button:
+            return self.sync_list_action(action="show_desktop_sync_task_selector")
+        self.bridge.handle_menu_event({
+            "event_id": "evt-open-sync",
+            "event_key": menu,
+            "operator_id": "ou_admin",
+        })
+        return self.bridge.send_card.call_args.args[1]
+
+    def sync_list_action(self, option=None, **payload):
+        event = {
+            "event_id": f"evt-sync-{self.bridge.update_card.call_count}",
+            "operator_id": "ou_admin", "message_id": "om_current_status",
+            "chat_id": "oc_test", "token": "token-test",
+            "action_tag": "select_static" if option else "button",
+            "option": option, "action_value": json.dumps(payload),
+        }
+        before = self.bridge.update_card.call_count
+        self.bridge.handle_card_event(event)
+        self.assertEqual(self.bridge.update_card.call_count, before + 1)
+        return self.bridge.update_card.call_args.args[1]
+
+    def sync_task_ids(self, card):
+        return [
+            option["value"]
+            for element in card["body"]["elements"]
+            if element["tag"] == "select_static" and element.get("name") == "task_selector"
+            for option in element["options"]
+        ]
+
+    def test_both_task_menus_use_native_dropdown_before_optional_filter(self):
+        title = "两个同名 Task 的完整标题 <test>" * 8
+        tasks = [dict(task, title=title) for task in self.tasks()[:2]]
+        for menu in ("select_task", "sync_desktop_switch"):
+            with self.subTest(menu=menu):
+                card = self.open_sync_list({
+                    "selected": {"ou_admin": "task-a"},
+                    "last_projects": {"ou_admin": "removed"},
+                    "task_queries": {"ou_admin": "not found"},
+                    "task_pages": {"ou_admin": 5},
+                    "task_scopes": {"ou_admin": "recent"},
+                    "recent_task_ids": {"ou_admin": ["task-a"]},
+                }, tasks, menu=menu)
+                elements = card["body"]["elements"]
+                self.assertFalse(any(e["tag"] == "interactive_container" for e in elements))
+                fields = [e for e in elements if e["tag"] == "select_static"]
+                self.assertEqual([e["name"] for e in fields], [
+                    "project_selector", "task_selector", "task_scope_selector",
+                ])
+                self.assertNotIn("initial_option", fields[1])
+                self.assertEqual(fields[2]["initial_option"], "all")
+                self.assertEqual(self.sync_task_ids(card), ["task-a", "task-b"])
+                for option in fields[1]["options"]:
+                    self.assertIn(title, option["text"]["content"])
+                result = self.sync_list_action("task-b")
+                self.assertEqual(self.bridge.load_state()["selected"]["ou_admin"], "task-b")
+                expected = "当前 Task 已切换" if menu == "select_task" else "接续选定的 Task"
+                self.assertIn(expected, json.dumps(result, ensure_ascii=False))
+
+    def test_task_dropdown_rejects_wrong_user_chat_and_late_confirmation_events(self):
+        self.bridge.ALLOWED_USERS["ou_other"] = {"*"}
+        self.open_sync_list({}, self.tasks())
+        event = {
+            "message_id": "om_current_status", "operator_id": "ou_admin",
+            "chat_id": "oc_test", "token": "token-test", "action_tag": "select_static",
+            "action_name": "task_selector", "option": "task-a",
+        }
+        for key, value in (("operator_id", "ou_other"), ("chat_id", "oc_other")):
+            self.bridge.handle_card_event({**event, "event_id": key, key: value})
+        self.assertFalse(self.bridge.load_state().get("selected"))
+        self.bridge.update_card.assert_not_called()
+        self.sync_list_action("task-b")
+        self.bridge.handle_card_event({**event, "event_id": "late-choice"})
+        saved = self.bridge.load_state()
+        self.assertEqual(saved["selected"]["ou_admin"], "task-b")
+        self.assertEqual(saved["card_contexts"]["om_current_status"]["type"], "desktop_sync_confirmation")
+        self.bridge.latest_task_turn.assert_called_once_with("task-b")
+
+    def test_both_dropdowns_paginate_and_block_stale_choices(self):
+        tasks = [{"id": f"t{i}", "title": f"Task {i}", "project": "work"} for i in range(51)]
+        def next_page(card):
+            button = next(e for e in card["body"]["elements"] if e.get("text", {}).get("content") == "下一页")
+            return self.sync_list_action(**button["behaviors"][0]["value"])
+        for menu in ("select_task", "sync_desktop_switch"):
+            with self.subTest(menu=menu):
+                first = self.open_sync_list({"selected": {"ou_admin": "t50"}}, tasks, menu=menu)
+                self.assertEqual(self.sync_task_ids(first), [t["id"] for t in tasks[:50]])
+                self.assertEqual(self.sync_task_ids(next_page(first)), ["t50"])
+                reset = self.sync_list_action("t0")
+                self.assertIn("请重新选择", json.dumps(reset, ensure_ascii=False))
+                self.assertEqual(self.bridge.load_state()["selected"]["ou_admin"], "t50")
+                self.assertEqual(self.sync_task_ids(next_page(reset)), ["t50"])
+                result = self.sync_list_action("t50")
+                expected = "当前 Task 已切换" if menu == "select_task" else "接续选定的 Task"
+                self.assertIn(expected, json.dumps(result, ensure_ascii=False))
+
+    def test_switch_project_clears_empty_filter_and_refresh_uses_own_project(self):
+        self.open_sync_list({}, self.tasks(), menu="select_task")
+        empty = self.sync_list_action("favorites")
+        self.assertEqual(self.sync_task_ids(empty), [])
+        self.assertIn("全部 Task", json.dumps(empty, ensure_ascii=False))
+        self.assertEqual(self.sync_task_ids(self.sync_list_action("thesis")), ["task-c"])
+        saved = self.bridge.load_state()
+        saved["last_projects"]["ou_admin"] = "deepori"
+        saved["task_scopes"]["ou_admin"] = "recent"
+        self.bridge.save_state(saved)
+        self.assertEqual(self.sync_task_ids(self.sync_list_action(action="refresh_task_list")), ["task-c"])
+        self.sync_list_action("task-c")
+        self.assertEqual(self.bridge.load_state()["selected"]["ou_admin"], "task-c")
+
+    def test_text_search_and_list_support_unnamed_dropdown_actions(self):
+        self.bridge.recent_tasks = lambda user_id: self.tasks()
+        self.bridge.reply_card_message = mock.Mock(return_value=(True, "om_current_status"))
+        self.bridge.update_card = mock.Mock(return_value=True)
+        for text, expected in (("搜索 Site", ["task-b"]), ("/list", ["task-a", "task-b"])):
+            self.bridge.handle_message_event({
+                "sender_type": "user", "sender_id": "ou_admin", "message_type": "text",
+                "chat_type": "p2p", "chat_id": "oc_test", "message_id": "om_input_" + text,
+                "content": text,
+            })
+            card = self.bridge.reply_card_message.call_args.args[1]
+            self.assertEqual(self.sync_task_ids(card), expected)
+            self.assertEqual(self.sync_task_ids(self.sync_list_action("thesis")), ["task-c"])
+            self.sync_list_action("deepori")
+        self.sync_list_action("task-b")
+        self.assertEqual(self.bridge.load_state()["selected"]["ou_admin"], "task-b")
+
+    def test_missing_task_on_unnamed_callback_refreshes_without_switching(self):
+        tasks = self.tasks()
+        self.open_sync_list({"selected": {"ou_admin": "task-a"}}, tasks)
+        tasks.pop(1)
+        card = self.sync_list_action("task-b")
+        self.assertIn("重新选择", json.dumps(card, ensure_ascii=False))
+        self.assertEqual(self.sync_task_ids(card), ["task-a"])
+        self.assertEqual(self.bridge.load_state()["selected"]["ou_admin"], "task-a")
+        self.sync_list_action("task-a")
+        self.bridge.latest_task_turn.assert_called_once_with("task-a")
+
+    def test_late_second_pick_does_not_suppress_handoff_confirmation(self):
+        self.open_sync_list({}, self.tasks())
+        event = {
+            "type": "card.action.trigger", "event_id": "first",
+            "message_id": "om_current_status", "operator_id": "ou_admin",
+            "chat_id": "oc_test", "token": "token-test", "action_tag": "select_static",
+            "action_name": "task_selector", "option": "task-b",
+        }
+        second = {**event, "event_id": "second", "option": "task-a"}
+        self.bridge.register_ui_intent(event)
+        def queue_second_pick(task_id):
+            self.bridge.register_ui_intent(second)
+            return {"status": "completed"}
+        self.bridge.latest_task_turn.side_effect = queue_second_pick
+        self.bridge.handle_card_event(event)
+        self.bridge.handle_card_event(second)
+        self.bridge.update_card.assert_called_once()
+        result = self.bridge.update_card.call_args.args[1]
+        self.assertIn("接续选定的 Task", json.dumps(result, ensure_ascii=False))
+        self.assertEqual(self.bridge.load_state()["selected"]["ou_admin"], "task-b")
+
+    def test_old_clickable_card_can_confirm_once_but_not_replay(self):
+        self.open_sync_list({}, self.tasks())
+        event = {
+            "event_id": "old-pick", "operator_id": "ou_admin", "chat_id": "oc_test",
+            "message_id": "om_current_status", "token": "token-test",
+            "action_tag": "interactive_container",
+            "action_value": json.dumps({"action": "select_desktop_sync_task", "task_id": "task-b"}),
+        }
+        self.bridge.handle_card_event(event)
+        self.bridge.handle_card_event({**event, "event_id": "replay"})
+        self.assertEqual(self.bridge.load_state()["selected"]["ou_admin"], "task-b")
+        self.bridge.latest_task_turn.assert_called_once_with("task-b")
+        self.bridge.update_card.assert_called_once()
+
+    def test_old_confirm_and_cancel_cannot_overwrite_an_open_handoff_picker(self):
+        self.open_sync_list({"selected": {"ou_admin": "task-a"}}, self.tasks())
+        self.bridge.confirm_desktop_sync = mock.Mock()
+        self.bridge.patch_card = mock.Mock()
+        for action in ("confirm_desktop_sync", "cancel_desktop_sync"):
+            self.bridge.handle_card_event({
+                "event_id": action, "operator_id": "ou_admin", "chat_id": "oc_test",
+                "message_id": "om_current_status", "action_tag": "button",
+                "action_value": json.dumps({"action": action, "task_id": "task-a"}),
+            })
+        self.bridge.confirm_desktop_sync.assert_not_called()
+        self.bridge.patch_card.assert_not_called()
+        self.assertIn("接续选定的 Task", json.dumps(self.sync_list_action("task-b"), ensure_ascii=False))
+
+    def test_handoff_confirmation_with_removed_current_reopens_handoff_picker(self):
+        self.bridge.save_state({"authorized_chats": {"ou_admin": ["oc_test"]}})
+        self.bridge.recent_tasks = lambda user_id: self.tasks()
+        self.bridge.latest_task_turn = mock.Mock(return_value={"status": "completed"})
+        self.bridge.patch_card = mock.Mock(return_value=True)
+        self.bridge.update_card = mock.Mock(return_value=True)
+        self.bridge.handle_card_event({
+            "event_id": "no-current", "operator_id": "ou_admin", "chat_id": "oc_test",
+            "message_id": "om_current_status", "action_tag": "button",
+            "action_value": json.dumps({"action": "confirm_desktop_sync", "task_id": "removed"}),
+        })
+        self.assertEqual(self.sync_task_ids(self.bridge.patch_card.call_args.args[1]), ["task-a", "task-b"])
+        self.assertIn("接续选定的 Task", json.dumps(self.sync_list_action("task-a"), ensure_ascii=False))
+
+    def test_sync_menu_ignores_switch_filters_and_preserves_them(self):
+        tasks = self.tasks()
+        self.bridge.TASKS_PER_PAGE = 1
+        switch_state = {
+            "task_scopes": {"ou_admin": "recent"},
+            "task_queries": {"ou_admin": "not in this project"},
+            "task_pages": {"ou_admin": 1},
+            "recent_task_ids": {"ou_admin": ["task-b"]},
+            "last_projects": {"ou_admin": "deepori"},
+            "selected": {"ou_admin": "task-a"},
+        }
+        card = self.open_sync_list(switch_state, tasks)
+        self.assertEqual(self.sync_task_ids(card), ["task-a"])
+        self.assertEqual(self.sync_task_ids(self.sync_list_action("recent")), ["task-b"])
+        self.assertEqual(self.sync_task_ids(self.sync_list_action("thesis")), ["task-c"])
+        saved = self.bridge.load_state()
+        for key, value in switch_state.items():
+            self.assertEqual(saved[key], value)
+
+    def test_sync_button_and_project_change_show_all_until_explicitly_filtered(self):
+        tasks = self.tasks()
+        card = self.open_sync_list({
+            "task_scopes": {"ou_admin": "favorites"},
+            "recent_task_ids": {"ou_admin": ["task-b"]},
+            "favorite_task_ids": {"ou_admin": ["task-a"]},
+        }, tasks, from_button=True)
+        self.assertEqual(self.sync_task_ids(card), ["task-a", "task-b"])
+        self.assertEqual(self.sync_task_ids(self.sync_list_action("favorites")), ["task-a"])
+        filtered = self.sync_list_action("recent")
+        self.assertEqual(self.sync_task_ids(filtered), ["task-b"])
+        self.assertIn("1/2 个 Task", json.dumps(filtered, ensure_ascii=False))
+        self.assertEqual(self.sync_task_ids(self.sync_list_action("thesis")), ["task-c"])
+        self.assertEqual(self.sync_task_ids(self.sync_list_action("deepori")), ["task-a", "task-b"])
+        self.assertEqual(self.bridge.load_state()["task_scopes"]["ou_admin"], "favorites")
+
+    def test_sync_refresh_page_and_favorite_still_lead_to_confirmation(self):
+        tasks = self.tasks()
+        self.bridge.TASKS_PER_PAGE = 1
+        card = self.open_sync_list({"selected": {"ou_admin": "task-a"}}, tasks)
+        for label in ("下一页", "刷新 Task 列表", "收藏当前 Task"):
+            button = next(e for e in card["body"]["elements"] if e.get("text", {}).get("content") == label)
+            card = self.sync_list_action(**button["behaviors"][0]["value"])
+            self.assertEqual(self.sync_task_ids(card), ["task-b"])
+            state = self.bridge.load_state()
+            self.assertEqual(state["card_contexts"]["om_current_status"]["type"], "desktop_sync_selection")
+            self.assertEqual(state["selected"]["ou_admin"], "task-a")
+        confirmation = self.sync_list_action("task-b")
+        self.assertIn("接续选定的 Task", json.dumps(confirmation, ensure_ascii=False))
+        self.bridge.latest_task_turn.assert_called_once_with("task-b")
+
+    def test_sync_uses_rendered_project_and_rejects_stale_selection(self):
+        tasks = self.tasks()
+        card = self.open_sync_list({"last_projects": {"ou_admin": "removed"}}, tasks)
+        self.assertEqual(self.sync_task_ids(card), ["task-a", "task-b"])
+        self.assertEqual(self.sync_task_ids(self.sync_list_action("thesis")), ["task-c"])
+        stale = self.sync_list_action("task-b")
+        self.assertEqual(self.sync_task_ids(stale), ["task-c"])
+        self.assertNotIn("ou_admin", self.bridge.load_state().get("selected", {}))
+        self.assertIn("接续选定的 Task", json.dumps(self.sync_list_action("task-c"), ensure_ascii=False))
+
+    def test_sync_rejects_an_old_option_after_filtering_the_same_project(self):
+        self.open_sync_list({
+            "selected": {"ou_admin": "task-a"},
+            "recent_task_ids": {"ou_admin": ["task-a"]},
+        }, self.tasks())
+        card = self.sync_list_action("recent")
+        refresh = next(e for e in card["body"]["elements"] if e.get("text", {}).get("content") == "刷新 Task 列表")
+        card = self.sync_list_action(**refresh["behaviors"][0]["value"])
+        self.assertEqual(self.sync_task_ids(card), ["task-a"])
+        stale = self.sync_list_action("task-b")
+        self.assertIn("请重新选择", json.dumps(stale, ensure_ascii=False))
+        self.bridge.latest_task_turn.assert_not_called()
+        self.assertEqual(self.bridge.load_state()["selected"]["ou_admin"], "task-a")
+
+    def test_cancel_sync_keeps_switch_project_search_and_page(self):
+        switch_state = {
+            "selected": {"ou_admin": "task-a"},
+            "last_projects": {"ou_admin": "thesis"},
+            "task_queries": {"ou_admin": "paper"},
+            "task_pages": {"ou_admin": 2},
+        }
+        self.open_sync_list(switch_state, self.tasks())
+        self.sync_list_action(action="cancel_task_switch", task_id="task-a")
+        saved = self.bridge.load_state()
+        for key, value in switch_state.items():
+            self.assertEqual(saved[key], value)
+
+    def test_sync_can_select_from_fallback_when_saved_project_disappears(self):
+        self.open_sync_list({"last_projects": {"ou_admin": "removed"}}, self.tasks())
+        confirmation = self.sync_list_action("task-b")
+        self.assertIn("接续选定的 Task", json.dumps(confirmation, ensure_ascii=False))
+        self.assertEqual(self.bridge.load_state()["selected"]["ou_admin"], "task-b")
+
     def test_desktop_sync_task_selection_returns_to_confirmation(self):
         tasks = self.tasks()
         self.bridge.recent_tasks = lambda user_id: tasks

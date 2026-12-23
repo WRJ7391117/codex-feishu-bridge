@@ -93,12 +93,14 @@ private struct AuthorizedUserDraft: Identifiable {
     var name: String
     var openID: String
     var projects: String
+    var desktopFirst: Bool
 
-    init(id: UUID = UUID(), name: String = "", openID: String = "", projects: String = "*") {
+    init(id: UUID = UUID(), name: String = "", openID: String = "", projects: String = "*", desktopFirst: Bool = false) {
         self.id = id
         self.name = name
         self.openID = openID
         self.projects = projects
+        self.desktopFirst = desktopFirst
     }
 }
 
@@ -1517,6 +1519,7 @@ private final class BridgeViewModel: ObservableObject {
             (
                 name: user.name.trimmingCharacters(in: .whitespacesAndNewlines),
                 openID: user.openID.trimmingCharacters(in: .whitespacesAndNewlines),
+                desktopFirst: user.desktopFirst,
                 projects: user.projects
                     .split(whereSeparator: { $0 == "," || $0 == "，" })
                     .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -1567,7 +1570,7 @@ private final class BridgeViewModel: ObservableObject {
 
     private func saveConfiguration(
         profile: String,
-        users: [(name: String, openID: String, projects: [String], index: Int)],
+        users: [(name: String, openID: String, desktopFirst: Bool, projects: [String], index: Int)],
         currentTaskEventKey: String,
         eventKey: String,
         newTaskEventKey: String,
@@ -1605,12 +1608,18 @@ private final class BridgeViewModel: ObservableObject {
         }
 
         var config = bridge.readConfig()
+        let previous = configuredUsers(from: config)
+        let desktopFirstChanged = users.contains { user in
+            let saved = previous.first { $0.openID == user.openID }
+            return (saved?.desktopFirst ?? false) != user.desktopFirst
+        }
         config["lark_profile"] = profile
         config["allowed_users"] = users.map { user in
             [
                 "name": user.name.isEmpty ? "用户 \(user.index + 1)" : user.name,
                 "open_id": user.openID,
                 "allowed_projects": user.projects,
+                "desktop_first": user.desktopFirst,
             ] as [String: Any]
         }
         config["allowed_sender_id"] = users[0].openID
@@ -1636,6 +1645,10 @@ private final class BridgeViewModel: ObservableObject {
 
         do {
             let wasRunning = bridge.isRunning()
+            if wasRunning && desktopFirstChanged && !bridge.isUpdateInstallationSafe() {
+                presentError(title: "配置未保存", message: "更改桌面优先会重启桥接。请等运行和排队的消息处理完后再保存。")
+                return
+            }
             try bridge.writeConfig(config)
             try bridge.removeAccessRequests(openIDs: Set(users.map(\.openID)))
             if wasRunning {
@@ -1768,10 +1781,12 @@ private final class BridgeViewModel: ObservableObject {
                       !projects.isEmpty else {
                     return nil
                 }
+                let preference = user["desktop_first"] as? NSNumber
                 return AuthorizedUserDraft(
                     name: user["name"] as? String ?? "",
                     openID: openID,
-                    projects: projects.joined(separator: ", ")
+                    projects: projects.joined(separator: ", "),
+                    desktopFirst: preference.map { CFGetTypeID($0) == CFBooleanGetTypeID() && $0.boolValue } ?? false
                 )
             }
         }
@@ -3551,6 +3566,7 @@ private struct ConfigurationView: View {
                             text: $user.openID,
                             monospaced: true
                         )
+                        .onChange(of: user.openID) { _ in user.desktopFirst = false }
                         configurationField(
                             "允许项目",
                             placeholder: "英文逗号分隔；* 表示全部项目",
@@ -3574,6 +3590,12 @@ private struct ConfigurationView: View {
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
+                        Toggle("桌面优先", isOn: $user.desktopFirst)
+                            .toggleStyle(.switch)
+                        Text("这位用户发来纯文字时，优先在已运行的 Codex 桌面端打开原 Task，可能切换这台 Mac 上显示的对话。桌面未接手时，桥接仍会尝试后台处理。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                     .padding(14)
                     .background(Color(nsColor: .controlBackgroundColor))
